@@ -56,7 +56,7 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: $ARCH
-Depends: fuse3, libcurl4, libssl3
+Depends: fuse3, libcurl4, libssl3, libexpat1
 Maintainer: Leo Li <leoustc@icloud.com>
 Description: bucketfs FUSE filesystem backed by S3
  A local POSIX filesystem with an S3-backed cache.

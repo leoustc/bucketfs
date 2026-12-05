@@ -7,8 +7,8 @@ LDFLAGS :=
 LDLIBS  :=
 
 # Use pkg-config for FUSE3
-FUSE_CFLAGS := $(shell pkg-config fuse3 --cflags)
-FUSE_LIBS   := $(shell pkg-config fuse3 --libs)
+FUSE_CFLAGS := $(shell pkg-config fuse3 expat --cflags)
+FUSE_LIBS   := $(shell pkg-config fuse3 expat --libs)
 
 # Libraries
 LDLIBS += $(FUSE_LIBS) -lcurl -lssl -lcrypto

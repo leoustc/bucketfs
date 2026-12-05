@@ -36,42 +36,67 @@ and mount namespace.
 | Phase | Behavior |
 | --- | --- |
 | Configure | Choose bucket names, provider settings, and distinct writer prefixes. |
-| Start | Acquire lifetime ownership of mount and cache directories, clear owned scratch, prefetch workdirs, and start read-only FUSE and native writable binds. Report readiness after all mounts succeed. Roll back owned mounts on failure. |
+| Start | Acquire lifetime ownership of mount and cache directories, clear owned scratch, and recursively download each configured workdir prefix. Start read-only FUSE and native writable binds. Report readiness after all mounts succeed. Roll back owned mounts on failure. |
 | Compute | Use the local namespace. The whole workdir is prefetched. Other file contents are fetched on open or read. Metadata and listings can contact S3. |
-| Commit | The daemon quiesces writable binds, stops and joins FUSE workers, and unmounts all buckets. It uploads eligible outputs, returns the actual result, and exits. |
+| Commit | The daemon quiesces writable binds, stops and joins FUSE workers, and unmounts all buckets. It recursively syncs new and content-changed eligible files to each workdir prefix, returns the actual result, and exits. |
 
 A private Unix socket carries commit requests and status. Startup reports
 readiness over a separate channel. A busy writable mount or failed
-quiescence prevents upload. SIGINT and SIGTERM request teardown, and there
-is no automatic restart.
+quiescence prevents upload. SIGINT and SIGTERM request teardown or cancel an
+active commit. There is no automatic restart.
 
-## Publication boundary
+## Folder sync and publication
 
-`lastuploadfile` names an application-created file relative to the workdir.
-It defaults to `.exitcode`. Startup excludes the configured marker from
-prefetch. After quiescence, the daemon publishes an eligible marker only
-when all preceding required uploads for that workdir succeed. An empty
-setting disables the barrier. The application determines the marker content.
+Sync-down records the canonical S3 key, size, and streaming SHA-256 digest
+of every successfully prefetched file. This per-bucket baseline stays in
+memory for the runtime. Sync-up walks the quiesced workdir and uploads new
+keys and changed-size files directly. For a baseline key with the same size,
+it hashes the open local file and uploads only when the digest differs.
+The comparison uses local reads without querying S3 again. One writer owns
+the prefix, and the baseline assumes other clients leave its contents
+unchanged during the run.
 
-This is logical completion for one workdir, with individual S3 PUTs visible
-as they succeed. S3 updates are not atomic across objects or buckets.
-A failed commit can leave partial output, and interruption during a PUT can
-leave its remote outcome unknown. Use a distinct attempt prefix or let the
-orchestrator manage remote state so consumers only trust the current
-attempt's marker.
+`lastuploadfile` defaults to `.exitcode`. Sync-down includes this file like
+any other input. Ordinary sync-up excludes only the exact configured
+workdir-relative path. If an eligible file is present there, the daemon
+uploads it separately and last after all required sync operations for that
+workdir succeed, including when its contents match the baseline. An empty
+setting disables the exclusion and ordering. BucketFS leaves interpretation
+and freshness to the workflow.
+
+Workflows that require fresh completion state can overwrite or remove the
+inherited local marker, or use a distinct attempt prefix. Any old remote
+marker can remain after a failed sync. Individual S3 objects can become
+visible as they succeed. A failed commit can leave partial output, and an
+interrupted PUT can leave its remote outcome unknown.
+
+Commit uses a single PUT for files below 64 MiB, including zero-byte files.
+Files at or above that threshold use sequential multipart requests over
+bounded ranges of the open file. The target part size starts at 64 MiB and
+grows as needed to stay within 10,000 parts. The limits are 5 GiB per part
+and a conservative 5 TiB per object. The last part may be shorter. File
+sizes above the object limit fail before initiation.
+
+The daemon keeps upload IDs and the ordered completion manifest in memory.
+Transient part retries reuse their part number and byte range. Success
+requires the completion response to report a valid result. A confirmed
+failure or cancellation triggers one bounded abort attempt for a known
+incomplete upload ID. An uncertain initiation or completion is reported
+without replay and may require provider lifecycle cleanup. A required file
+failure suppresses its workdir marker.
 
 ## Boundaries and validation
 
-- Each writable S3 prefix has one writer. There is no distributed locking,
-  conflict resolution, write-through sync, or remote rollback.
-- Commit writes eligible regular file contents and leaves existing remote
-  keys after local deletion or rename. Directories, POSIX metadata, symlinks,
+- Each writable S3 prefix has one writer. External updates to its contents
+  during a run are unsupported. Sync is one-way in each phase, with no
+  distributed locking, conflict resolution, write-through, or remote rollback.
+- Commit leaves existing remote keys after local deletion or rename. A rename
+  to a new key uploads the destination. Directories, POSIX metadata, symlinks,
   and hard-link relationships remain local. Multiply linked files are skipped.
 - The caller keeps the configuration at mode `0600` and owns the private
   cache. Temporary staging sits outside the mounted namespace. Scratch path
   confinement uses Linux `openat2`.
-- The isolated tests cover readiness, runtime ownership, and the marker
-  barrier with simulated mounts and loopback HTTP. Kernel mounts, provider
-  interoperability, key encoding, and transfer limits need target-environment
-  verification. The test suite does not establish throughput or provider
-  certification.
+- The isolated tests cover readiness, runtime ownership, incremental sync,
+  marker ordering, and signed multipart requests with simulated mounts and
+  loopback HTTP. Kernel mounts, provider interoperability, and throughput
+  require separate validation.

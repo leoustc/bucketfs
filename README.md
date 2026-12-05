@@ -24,7 +24,8 @@ recovery journal.
 **Simple** means configure, start, compute, and commit. **Scalable** means
 independent compute instances can share S3-backed input and write to separate
 prefixes. **High-performance** refers to native local filesystem I/O in the
-writable workdir, lazy input retrieval, and deferred output uploads.
+writable workdir, lazy input retrieval, and deferred uploads that skip
+unchanged files.
 
 ## Quickstart
 
@@ -80,8 +81,9 @@ lastuploadfile = .exitcode
 bucketfs start
 ```
 
-BucketFS prepares fresh scratch, prefetches each configured workdir, and
-returns success when all mounts are ready. Linux needs FUSE3, `/dev/fuse`,
+BucketFS prepares fresh scratch and recursively downloads each configured
+workdir prefix, including a configured marker if present. Start returns
+success when all mounts are ready. Linux needs FUSE3, `/dev/fuse`,
 and kernel 5.6 or later. Mountpoints must be empty. Native writable binds
 require mount privileges, typically root. Use the same unchanged config,
 effective user, and mount namespace for both commands.
@@ -96,8 +98,8 @@ printf '%s\n' "$rc" > .exitcode
 cd /
 ```
 
-The application creates the marker. Finish all writes, close files, and leave
-the mount before committing.
+The application owns the marker and can overwrite an inherited one as shown.
+Finish all writes, close files, and leave the mount before committing.
 
 ### 4. Commit
 
@@ -106,9 +108,12 @@ bucketfs commit
 ```
 
 The daemon quiesces the writable mounts, stops FUSE, unmounts all buckets,
-and uploads eligible regular files. The command waits for the actual result
-and the daemon ends the runtime. SIGTERM and SIGINT request teardown without
-uploading.
+and recursively uploads new or content-changed regular files. It compares
+against an in-memory record of prefetched sizes and SHA-256 digests, so
+same-size edits are detected and unchanged files use no upload bandwidth.
+The command waits for the actual result and the daemon ends the runtime.
+SIGTERM and SIGINT request teardown during compute and cancel an in-progress
+commit.
 
 ## Configuration reference
 
@@ -124,34 +129,56 @@ uploading.
 | `cachepath` | `/tmp/bucketfs` | Private scratch base. Each bucket uses `<cachepath>/.<bucket>`. |
 | `workdir` | Unset | Writable subdirectory under `/<bucket>`. |
 | `download_retries` | `5` | Transfer attempts for downloads and uploads. |
-| `lastuploadfile` | `.exitcode` | Application-created marker path relative to the workdir. An empty value disables the barrier. |
+| `lastuploadfile` | `.exitcode` | Exact workdir-relative marker path. An empty value disables special handling. |
 
 ## Completion and limits
 
-The daemon uploads `lastuploadfile` only after quiescence and all prior
-required uploads for that workdir succeed. Startup excludes an old remote
-marker from prefetch. Use a fresh attempt prefix or have the orchestrator
-isolate the current marker from earlier attempts. A successful marker signals
-logical completion for that workdir. Individual objects can become visible
-before the marker, and failed commits can leave partial results in S3.
+Commit excludes the exact `lastuploadfile` path from ordinary sync-up. If an
+eligible marker is present, the daemon uploads it separately and last after
+all required sync-up operations for that workdir succeed, even if its contents
+match the prefetched copy. An empty setting makes every path follow ordinary
+incremental comparison.
 
-BucketFS leaves existing remote keys in place after local deletion or rename.
-Commit persists eligible file contents. Symlinks, empty directories, POSIX
-metadata, and hard-link relationships stay local. Multiply linked regular
-files are skipped. A failed teardown can leave a stale mount or retired
-scratch. Release any remaining users before removing retired scratch.
+The workflow owns the marker's meaning. For fresh completion state, overwrite
+or remove an inherited local marker, or use a fresh attempt prefix. Removing
+it locally prevents another upload. The previous remote marker can remain
+even after a failed commit. Files can become visible before the marker, so
+publication can leave partial results when a commit fails.
+
+Files below **64 MiB**, including empty files, use one S3 PUT. At **64 MiB**
+and above, BucketFS streams sequential multipart uploads, starting with
+64 MiB parts and increasing their size to stay within 10,000 parts. BucketFS
+permits parts up to 5 GiB and files up to 5 TiB. Providers can impose lower
+limits. The final part may be shorter.
+
+Transient failures retry the same part and bytes within `download_retries`.
+On a confirmed failure or cancellation, BucketFS makes one bounded attempt
+to abort the known incomplete upload. It reports uncertain initiation or
+completion outcomes without replaying them. Configure the provider's
+incomplete-upload lifecycle cleanup where available. A failed multipart
+output suppresses that workdir's completion marker.
+
+Use one writer per workdir prefix and keep its remote contents unchanged by
+other clients during a run. Commit compares against the bytes fetched at
+start and does no remote revalidation. Local deletion leaves the remote key
+in place. A rename to a new path uploads the destination and leaves the old
+key in place. Symlinks, empty directories, POSIX metadata, and hard-link
+relationships stay local. Multiply linked regular files are skipped. A failed
+teardown can leave a stale mount or retired scratch. Release any remaining
+users before removing retired scratch.
 
 ## Build and test
 
 On Debian or Ubuntu, install `build-essential`, `pkg-config`, `libfuse3-dev`,
-`libcurl4-openssl-dev`, and `libssl-dev`, then run `make build`.
+`libcurl4-openssl-dev`, `libssl-dev`, and `libexpat1-dev`, then run `make build`.
 The Debian packages in `build/` include the executable, documentation, and
 the sample configuration. To install the package for your architecture,
 run `sudo apt install "./build/bucketfs_$(dpkg --print-architecture).deb"`.
 The administrator creates the active config.
 
 `make test` exercises the lifecycle with simulated mounts and loopback S3
-endpoints. Real FUSE and bind behavior, provider interoperability, and
-throughput require separate validation.
+endpoints, including incremental sync and signed multipart requests. Real
+FUSE and bind behavior, provider interoperability, and throughput require
+separate validation.
 
 See [Architecture](ARCHITECTURE.md) and the [Apache 2.0 license](LICENSE).

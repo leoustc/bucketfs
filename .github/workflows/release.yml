@@ -18,7 +18,9 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libfuse3-dev libcurl4-openssl-dev libssl-dev
+          sudo apt-get install -y build-essential pkg-config libfuse3-dev libcurl4-openssl-dev libssl-dev libexpat1-dev
+      - name: Run isolated regression tests
+        run: make test
       - name: Build Debian package
         run: make build
       - name: Verify package metadata and ownership

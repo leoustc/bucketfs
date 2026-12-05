@@ -14,6 +14,8 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <curl/curl.h>
+#include <expat.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 #include <errno.h>
@@ -67,8 +69,21 @@ typedef struct {
 } paths_t;
 
 typedef struct {
+    off_t size;
+    unsigned char sha256[SHA256_DIGEST_LENGTH];
+} file_fingerprint;
+
+typedef struct {
+    char *key;
+    file_fingerprint content;
+} baseline_entry;
+
+typedef struct {
     config_t cfg;
     paths_t path;
+    baseline_entry *baseline;
+    size_t baseline_len;
+    size_t baseline_cap;
     pthread_mutex_t synced_lock;
     char **synced_dirs;
     size_t synced_len;
@@ -324,8 +339,8 @@ static void fuse_path_from_s3(const char *abs, char *out, size_t cap) {
 }
 
 /* S3 transfer and metadata operations. */
-static int s3_download(const char *fuse_path, const char *local);
-static int s3_upload(const char *fuse_path, const char *local);
+static int s3_download(const char *fuse_path, const char *local, file_fingerprint *content);
+static int s3_upload(const char *fuse_path, int fd);
 static int s3_list_prefix(const char *fuse_path,
                           int (*cb)(const char *, void *),
                           void *arg);
@@ -378,7 +393,7 @@ static int ensure_cached_any(const char *fuse_path) {
         log_info("fetch %s", s3_path);
         struct timeval t0, t1;
         gettimeofday(&t0, NULL);
-        rc = s3_download(s3_path, local);
+        rc = s3_download(s3_path, local, NULL);
         gettimeofday(&t1, NULL);
         long long sz = (lstat(local, &st) == 0) ? (long long)st.st_size : -1;
         long long dt_ms = (long long)(t1.tv_sec - t0.tv_sec) * 1000LL +
@@ -590,26 +605,51 @@ static int load_config_all(const char *file, config_list *out) {
  * S3 HELPERS
  * ============================================================ */
 
+#define S3_XML_LIMIT (16 * 1024 * 1024)
+
 typedef struct {
     char *data;
     size_t len;
+    size_t cap;
 } mem_buf;
 
-static size_t curl_write_mem(void *ptr, size_t size, size_t nmemb, void *userdata) {
-    mem_buf *b = (mem_buf*)userdata;
-    size_t n = size * nmemb;
-    char *p = realloc(b->data, b->len + n + 1);
-    if (!p) return 0;
-    b->data = p;
-    memcpy(b->data + b->len, ptr, n);
-    b->len += n;
+static bool mem_append(mem_buf *b, const char *data, size_t len) {
+    if (len > S3_XML_LIMIT - b->len) return false;
+    size_t needed = b->len + len + 1;
+    if (needed > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap < needed) cap *= 2;
+        char *p = realloc(b->data, cap);
+        if (!p) return false;
+        b->data = p;
+        b->cap = cap;
+    }
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
     b->data[b->len] = '\0';
-    return n;
+    return true;
 }
 
+static size_t curl_write_mem(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    size_t n = size * nmemb;
+    return mem_append(userdata, ptr, n) ? n : 0;
+}
+
+typedef struct {
+    FILE *file;
+    EVP_MD_CTX *digest;
+} download_sink;
+
 static size_t curl_write_file(void *ptr, size_t size, size_t nmemb, void *userdata) {
-    FILE *f = (FILE*)userdata;
-    return fwrite(ptr, 1, size * nmemb, f);
+    download_sink *sink = userdata;
+    size_t written = fwrite(ptr, 1, size * nmemb, sink->file);
+    if (sink->digest && EVP_DigestUpdate(sink->digest, ptr, written) != 1) return 0;
+    return written;
+}
+
+static bool finish_sha256(EVP_MD_CTX *digest, unsigned char sha256[SHA256_DIGEST_LENGTH]) {
+    unsigned int n = 0;
+    return EVP_DigestFinal_ex(digest, sha256, &n) == 1 && n == SHA256_DIGEST_LENGTH;
 }
 
 static size_t curl_discard(void *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -646,46 +686,6 @@ static bool iso8601_basic(time_t t, char amz_date[17], char date_yyyymmdd[9]) {
     struct tm g;
     return gmtime_r(&t, &g) && strftime(amz_date, 17, "%Y%m%dT%H%M%SZ", &g) == 16 &&
            strftime(date_yyyymmdd, 9, "%Y%m%d", &g) == 8;
-}
-
-static void parse_host_from_endpoint(const char *endpoint, const char *bucket,
-                                     bool path_style, char *host_out, size_t cap) {
-    const char *p = endpoint;
-    const char *s = strstr(p, "://");
-    if (s) p = s + 3;
-    const char *slash = strchr(p, '/');
-    size_t n = slash ? (size_t)(slash - p) : strlen(p);
-    if (n + 1 > cap) n = cap - 1;
-    if (path_style) {
-        memcpy(host_out, p, n);
-        host_out[n] = '\0';
-        return;
-    }
-    if (bucket && bucket[0]) {
-        size_t bn = strlen(bucket);
-        if (bn + 1 + n + 1 > cap) bn = cap > n + 2 ? cap - n - 2 : 0;
-        snprintf(host_out, cap, "%s.%.*s", bucket, (int)n, p);
-        return;
-    }
-    memcpy(host_out, p, n);
-    host_out[n] = '\0';
-}
-
-static void url_encode(const char *in, char *out, size_t cap) {
-    static const char *hex = "0123456789ABCDEF";
-    size_t o = 0;
-    for (size_t i = 0; in[i] && o + 4 < cap; i++) {
-        unsigned char c = (unsigned char)in[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
-            out[o++] = (char)c;
-        } else {
-            out[o++] = '%';
-            out[o++] = hex[(c >> 4) & 0xF];
-            out[o++] = hex[c & 0xF];
-        }
-    }
-    out[o] = '\0';
 }
 
 static char *aws_sigv4_authorization(const char *method,
@@ -764,257 +764,568 @@ static int s3_key_from_path(const char *s3_path, char *out, size_t cap) {
     return 0;
 }
 
-static void s3_canonical_uri(const char *key, char *out, size_t cap) {
-    if (cfg()->s3_path_style) {
-        if (!key || key[0] == '\0') snprintf(out, cap, "/%s", cfg()->bucket);
-        else snprintf(out, cap, "/%s/%s", cfg()->bucket, key);
-    } else {
-        if (!key || key[0] == '\0') snprintf(out, cap, "/");
-        else snprintf(out, cap, "/%s", key);
-    }
+/* Keep one request target for SigV4 and libcurl. Endpoint paths are URL
+ * paths already, while object keys and query values are raw S3 names. */
+static bool uri_unreserved(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
 }
 
-static void split_endpoint(const char *endpoint,
-                           char *scheme, size_t scheme_cap,
-                           char *host, size_t host_cap,
-                           char *suffix, size_t suffix_cap) {
-    const char *p = endpoint;
-    const char *s = strstr(p, "://");
-    if (s) {
-        size_t n = (size_t)(s - p);
-        if (n + 1 > scheme_cap) n = scheme_cap - 1;
-        memcpy(scheme, p, n);
-        scheme[n] = '\0';
-        p = s + 3;
-    } else {
-        snprintf(scheme, scheme_cap, "https");
-    }
-    const char *slash = strchr(p, '/');
-    size_t hn = slash ? (size_t)(slash - p) : strlen(p);
-    if (hn + 1 > host_cap) hn = host_cap - 1;
-    memcpy(host, p, hn);
-    host[hn] = '\0';
-    if (slash) snprintf(suffix, suffix_cap, "%s", slash);
-    else suffix[0] = '\0';
+static int hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
 }
 
-static char *build_s3_url(const char *key, const char *query) {
-    char scheme[16], host[512], suffix[512];
-    split_endpoint(cfg()->endpoint, scheme, sizeof(scheme), host, sizeof(host),
-                   suffix, sizeof(suffix));
-    size_t cap = PATH_MAX * 2;
-    char *url = (char*)malloc(cap);
-    if (!url) return NULL;
-    if (cfg()->s3_path_style) {
-        if (!key || key[0] == '\0') {
-            snprintf(url, cap, "%s://%s%s/%s%s", scheme, host, suffix,
-                     cfg()->bucket, query ? query : "");
-        } else {
-            snprintf(url, cap, "%s://%s%s/%s/%s%s", scheme, host, suffix,
-                     cfg()->bucket, key, query ? query : "");
+static char *uri_encode(const char *input, bool keep_slash, bool endpoint_path) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t len = strlen(input);
+    if (len > (SIZE_MAX - 1) / 3) return NULL;
+    char *encoded = malloc(len * 3 + 1);
+    if (!encoded) return NULL;
+    char *out = encoded;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)input[i];
+        bool escaped = false;
+        if (endpoint_path && c == '%' && i + 2 < len) {
+            int hi = hex_digit(input[i + 1]), lo = hex_digit(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                c = (unsigned char)(hi * 16 + lo);
+                escaped = true;
+                i += 2;
+            }
         }
-    } else {
-        if (!key || key[0] == '\0') {
-            snprintf(url, cap, "%s://%s.%s%s%s", scheme, cfg()->bucket, host,
-                     suffix, query ? query : "");
+        if (uri_unreserved(c) || (c == '/' && keep_slash && !escaped)) {
+            *out++ = (char)c;
         } else {
-            snprintf(url, cap, "%s://%s.%s%s/%s%s", scheme, cfg()->bucket, host,
-                     suffix, key, query ? query : "");
+            *out++ = '%';
+            *out++ = hex[c >> 4];
+            *out++ = hex[c & 15];
         }
     }
-    return url;
+    *out = '\0';
+    return encoded;
 }
 
-static int s3_signed_request(const char *method,
-                             const char *key,
-                             const char *query,
-                             FILE *out_fp,
-                             const char *upload_path,
-                             mem_buf *out_mem,
-                             const char *range,
-                             curl_off_t *content_len_out,
-                             long *http_code_out) {
+typedef struct {
+    char *origin;
+    char *host;
+    char *uri;
+} s3_target;
+
+static void free_s3_target(s3_target *target) {
+    free(target->origin);
+    free(target->host);
+    free(target->uri);
+}
+
+static int make_s3_target(const char *key, s3_target *target) {
+    CURLU *endpoint = curl_url();
+    if (!endpoint) return -ENOMEM;
+    char *scheme = NULL, *host = NULL, *port = NULL, *path = NULL, *extra = NULL;
+    char *prefix = NULL, *encoded_key = NULL;
+    int rc = -EINVAL;
+    if (curl_url_set(endpoint, CURLUPART_URL, cfg()->endpoint,
+                     CURLU_DEFAULT_SCHEME | CURLU_PATH_AS_IS | CURLU_DISALLOW_USER) != CURLUE_OK ||
+        curl_url_get(endpoint, CURLUPART_SCHEME, &scheme, 0) != CURLUE_OK ||
+        (strcmp(scheme, "http") && strcmp(scheme, "https")) ||
+        curl_url_get(endpoint, CURLUPART_HOST, &host, 0) != CURLUE_OK ||
+        curl_url_get(endpoint, CURLUPART_PATH, &path, 0) != CURLUE_OK ||
+        curl_url_get(endpoint, CURLUPART_QUERY, &extra, 0) != CURLUE_NO_QUERY ||
+        curl_url_get(endpoint, CURLUPART_FRAGMENT, &extra, 0) != CURLUE_NO_FRAGMENT) goto done;
+    CURLUcode port_rc = curl_url_get(endpoint, CURLUPART_PORT, &port, CURLU_NO_DEFAULT_PORT);
+    if (port_rc != CURLUE_OK && port_rc != CURLUE_NO_PORT) goto done;
+
+    rc = -ENOMEM;
+    prefix = uri_encode(path, true, true);
+    encoded_key = uri_encode(key ? key : "", true, false);
+    if (!prefix || !encoded_key) goto done;
+    const char *join = *prefix && prefix[strlen(prefix) - 1] == '/' ? "" : "/";
+    if (asprintf(&target->host, "%s%s%s%s%s", cfg()->s3_path_style ? "" : cfg()->bucket,
+                 cfg()->s3_path_style ? "" : ".", host, port ? ":" : "", port ? port : "") < 0 ||
+        asprintf(&target->origin, "%s://%s/", scheme, target->host) < 0) goto done;
+
+    if (cfg()->s3_path_style) {
+        if (asprintf(&target->uri, "%s%s%s%s%s", prefix, join, cfg()->bucket,
+                     *encoded_key ? "/" : "", encoded_key) < 0) goto done;
+    } else if (asprintf(&target->uri, "%s%s%s", prefix, join, encoded_key) < 0) {
+        goto done;
+    }
+    rc = 0;
+
+done:
+    curl_free(scheme);
+    curl_free(host);
+    curl_free(port);
+    curl_free(path);
+    curl_free(extra);
+    curl_url_cleanup(endpoint);
+    free(prefix);
+    free(encoded_key);
+    if (rc != 0) free_s3_target(target);
+    return rc;
+}
+
+#define S3_ETAG_CAP 256
+
+typedef struct {
+    int fd;
+    off_t offset;
+    off_t size;
+} upload_range;
+
+typedef struct {
+    const char *method;
+    const char *key;
+    const char *query;
+    download_sink *download;
+    const upload_range *upload;
+    const mem_buf *xml;
+    bool abort_upload;
+} s3_request;
+
+typedef struct {
+    mem_buf *body;
+    long status;
+    curl_off_t content_length;
+    CURLcode transport;
+    bool attempted;
+    bool read_error;
+    bool etag_invalid;
+    char etag[S3_ETAG_CAP];
+} s3_response;
+
+typedef struct {
+    upload_range range;
+    off_t sent;
+    bool failed;
+} range_reader;
+
+static size_t read_upload_range(char *ptr, size_t size, size_t count, void *userdata) {
+    range_reader *reader = userdata;
+    size_t limit = size * count;
+    off_t remaining = reader->range.size - reader->sent;
+    if (!limit || !remaining) return 0;
+    if ((uint64_t)remaining < limit) limit = (size_t)remaining;
+    ssize_t n;
+    do {
+        n = pread(reader->range.fd, ptr, limit, reader->range.offset + reader->sent);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        reader->failed = true;
+        return CURL_READFUNC_ABORT;
+    }
+    reader->sent += n;
+    return (size_t)n;
+}
+
+static size_t read_s3_headers(char *ptr, size_t size, size_t count, void *userdata) {
+    s3_response *resp = userdata;
+    size_t len = size * count;
+    if (len >= 5 && !memcmp(ptr, "HTTP/", 5)) {
+        resp->etag[0] = '\0';
+        resp->etag_invalid = false;
+    } else if (len >= 5 && !strncasecmp(ptr, "ETag:", 5)) {
+        const char *start = ptr + 5, *end = ptr + len;
+        while (start < end && (*start == ' ' || *start == '\t')) start++;
+        while (end > start && strchr(" \t\r\n", end[-1])) end--;
+        size_t n = (size_t)(end - start);
+        if (resp->etag[0] || n < 3 || n >= sizeof(resp->etag) ||
+            start[0] != '"' || end[-1] != '"') {
+            resp->etag_invalid = true;
+        } else {
+            for (const char *p = start + 1; p < end - 1; p++) {
+                if (*p < '!' || *p > '~' || *p == '"') resp->etag_invalid = true;
+            }
+            memcpy(resp->etag, start, n);
+            resp->etag[n] = '\0';
+        }
+    }
+    return len;
+}
+
+static bool add_header(struct curl_slist **headers, const char *value) {
+    struct curl_slist *updated = curl_slist_append(*headers, value);
+    if (!updated) return false;
+    *headers = updated;
+    return true;
+}
+
+/* Return transport/local errors separately from status so the caller can
+ * distinguish a transient failure from an ambiguous multipart operation. */
+static int s3_signed_request(const s3_request *req, s3_response *resp) {
+    if (!req->abort_upload && transfer_cancelled()) return -EINTR;
+    s3_target target = {0};
+    int rc = make_s3_target(req->key, &target);
+    if (rc != 0) return rc;
+
     CURL *curl = curl_easy_init();
-    if (!curl) return -EIO;
-
-    char host[512];
-    parse_host_from_endpoint(cfg()->endpoint, cfg()->bucket, cfg()->s3_path_style, host, sizeof(host));
-
-    time_t now = time(NULL);
-    char amz_date[17], ymd[9];
-    if (!iso8601_basic(now, amz_date, ymd)) {
-        curl_easy_cleanup(curl);
-        return -EIO;
-    }
-
-    char canon_uri[PATH_MAX];
-    s3_canonical_uri(key, canon_uri, sizeof(canon_uri));
-
-    const char *payload_hash = "UNSIGNED-PAYLOAD";
-    const char *signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    char *auth = aws_sigv4_authorization(method, canon_uri, query ? query + 1 : "",
-                                         host, amz_date, ymd,
-                                         cfg()->region, cfg()->aws_access_key_id,
-                                         cfg()->aws_secret_access_key,
-                                         "s3", signed_headers, payload_hash);
-    if (!auth) {
-        curl_easy_cleanup(curl);
-        return -EIO;
-    }
-
     struct curl_slist *headers = NULL;
-    char h1[1024], h2[1024], h3[2048];
-    snprintf(h1, sizeof(h1), "Host: %s", host);
-    snprintf(h2, sizeof(h2), "x-amz-date: %s", amz_date);
-    snprintf(h3, sizeof(h3), "Authorization: %s", auth);
-    headers = curl_slist_append(headers, h1);
-    headers = curl_slist_append(headers, "x-amz-content-sha256: UNSIGNED-PAYLOAD");
-    headers = curl_slist_append(headers, h2);
-    headers = curl_slist_append(headers, h3);
+    char *auth = NULL, *request_target = NULL;
+    range_reader reader = {0};
+    char date[17], ymd[9];
 
-    char *url = build_s3_url(key, query);
-    if (!url) {
-        curl_slist_free_all(headers);
-        free(auth);
-        curl_easy_cleanup(curl);
-        return -EIO;
-    }
+    rc = -EIO;
+    if (!curl || !iso8601_basic(time(NULL), date, ymd)) goto done;
+    const char *query = req->query ? req->query : "";
+    const char *wire_query = !strcmp(query, "uploads=") ? "uploads" : query;
+    if (asprintf(&request_target, "%s%s%s", target.uri, *wire_query ? "?" : "", wire_query) < 0)
+        goto done;
+    auth = aws_sigv4_authorization(req->method, target.uri, query, target.host, date, ymd,
+                                   cfg()->region, cfg()->aws_access_key_id, cfg()->aws_secret_access_key,
+                                   "s3", "host;x-amz-content-sha256;x-amz-date", "UNSIGNED-PAYLOAD");
+    if (!auth) goto done;
+    char host_header[1024], date_header[64], auth_header[2048];
+    if (snprintf(host_header, sizeof(host_header), "Host: %s", target.host) >= (int)sizeof(host_header))
+        goto done;
+    snprintf(date_header, sizeof(date_header), "x-amz-date: %s", date);
+    snprintf(auth_header, sizeof(auth_header), "Authorization: %s", auth);
+    if (!add_header(&headers, host_header) || !add_header(&headers, date_header) ||
+        !add_header(&headers, "x-amz-content-sha256: UNSIGNED-PAYLOAD") ||
+        !add_header(&headers, auth_header) ||
+        (req->xml && !add_header(&headers, "Content-Type: application/xml"))) goto done;
 
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
-    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_xferinfo);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-    if (range && range[0]) {
-        curl_easy_setopt(curl, CURLOPT_RANGE, range);
-    }
-    if (strcmp(method, "HEAD") == 0) {
-        curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
-    }
-
-    if (out_fp) {
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_file);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, out_fp);
-    } else if (out_mem) {
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_mem);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, out_mem);
+#define SETOPT(option, value) do { if (curl_easy_setopt(curl, option, value) != CURLE_OK) goto done; } while (0)
+    SETOPT(CURLOPT_URL, target.origin);
+    SETOPT(CURLOPT_REQUEST_TARGET, request_target);
+    SETOPT(CURLOPT_HTTPHEADER, headers);
+    SETOPT(CURLOPT_NOSIGNAL, 1L);
+    SETOPT(CURLOPT_CONNECTTIMEOUT, req->abort_upload ? 5L : 10L);
+    SETOPT(CURLOPT_LOW_SPEED_LIMIT, 1L);
+    SETOPT(CURLOPT_LOW_SPEED_TIME, 30L);
+    if (req->abort_upload) {
+        SETOPT(CURLOPT_TIMEOUT, 5L);
     } else {
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_discard);
+        SETOPT(CURLOPT_XFERINFOFUNCTION, curl_xferinfo);
+        SETOPT(CURLOPT_NOPROGRESS, 0L);
+    }
+    SETOPT(CURLOPT_HEADERFUNCTION, read_s3_headers);
+    SETOPT(CURLOPT_HEADERDATA, resp);
+
+    if (!strcmp(req->method, "HEAD")) {
+        SETOPT(CURLOPT_NOBODY, 1L);
+    } else if (req->upload) {
+        reader.range = *req->upload;
+        SETOPT(CURLOPT_UPLOAD, 1L);
+        SETOPT(CURLOPT_READFUNCTION, read_upload_range);
+        SETOPT(CURLOPT_READDATA, &reader);
+        SETOPT(CURLOPT_INFILESIZE_LARGE, (curl_off_t)reader.range.size);
+    } else if (!strcmp(req->method, "POST")) {
+        SETOPT(CURLOPT_POSTFIELDS, req->xml ? req->xml->data : "");
+        SETOPT(CURLOPT_POSTFIELDSIZE_LARGE, req->xml ? (curl_off_t)req->xml->len : (curl_off_t)0);
+    } else if (req->abort_upload) {
+        SETOPT(CURLOPT_CUSTOMREQUEST, "DELETE");
     }
 
-    FILE *up = NULL;
-    struct stat st;
-    if (upload_path) {
-        up = fopen(upload_path, "rb");
-        if (!up) {
-            free(url);
-            curl_slist_free_all(headers);
-            free(auth);
-            curl_easy_cleanup(curl);
-            return -errno;
-        }
-        if (stat(upload_path, &st) != 0) {
-            fclose(up);
-            free(url);
-            curl_slist_free_all(headers);
-            free(auth);
-            curl_easy_cleanup(curl);
-            return -errno;
-        }
-        curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
-        curl_easy_setopt(curl, CURLOPT_READDATA, up);
-        curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)st.st_size);
+    if (req->download) {
+        SETOPT(CURLOPT_WRITEFUNCTION, curl_write_file);
+        SETOPT(CURLOPT_WRITEDATA, req->download);
+    } else if (resp->body) {
+        SETOPT(CURLOPT_WRITEFUNCTION, curl_write_mem);
+        SETOPT(CURLOPT_WRITEDATA, resp->body);
+    } else {
+        SETOPT(CURLOPT_WRITEFUNCTION, curl_discard);
     }
+#undef SETOPT
 
-    CURLcode res = curl_easy_perform(curl);
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    if (http_code_out) *http_code_out = code;
-    if (content_len_out) {
-        curl_off_t clen = -1;
-        if (curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &clen) == CURLE_OK) {
-            *content_len_out = clen;
-        } else {
-            *content_len_out = -1;
-        }
-    }
+    resp->attempted = true;
+    resp->transport = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp->status);
+    resp->content_length = -1;
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &resp->content_length);
+    resp->read_error = reader.failed || (req->upload && resp->transport == CURLE_OK &&
+                       resp->status == 200 && reader.sent != reader.range.size);
+    if (resp->transport == CURLE_OK && !resp->read_error) rc = 0;
+    else if (!req->abort_upload && transfer_cancelled()) rc = -EINTR;
 
-    if (up) fclose(up);
-    free(url);
+done:
+    if (curl) curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
     free(auth);
-    curl_easy_cleanup(curl);
+    free(request_target);
+    free_s3_target(&target);
+    return rc;
+}
 
-    if (res != CURLE_OK) return transfer_cancelled() ? -EINTR : -EIO;
-    if (code < 200 || code >= 300) return -EIO;
+enum s3_xml_kind { S3_LIST, S3_INITIATED, S3_COMPLETED };
+enum s3_xml_field { XML_NONE, XML_KEY, XML_TOKEN, XML_TRUNCATED, XML_ENCODING, XML_UPLOAD_ID, XML_ETAG };
+
+typedef struct {
+    enum s3_xml_kind kind;
+    XML_Parser parser;
+    unsigned depth;
+    const char *container_field;
+    bool container_has_key;
+    enum s3_xml_field field;
+    unsigned field_depth;
+    mem_buf text;
+    bool error;
+    bool truncated_set;
+    bool truncated;
+    bool url_encoded;
+    char *keys[1000];
+    size_t key_count;
+    char *token;
+    char *upload_id;
+    char *etag;
+} s3_xml;
+
+static void free_s3_xml(s3_xml *xml) {
+    for (size_t i = 0; i < xml->key_count; i++) free(xml->keys[i]);
+    free(xml->text.data);
+    free(xml->token);
+    free(xml->upload_id);
+    free(xml->etag);
+}
+
+static const char *xml_local_name(const char *name) {
+    const char *sep = strrchr(name, '|');
+    return sep ? sep + 1 : name;
+}
+
+static void XMLCALL s3_xml_open(void *userdata, const char *name, const char **attrs) {
+    (void)attrs;
+    s3_xml *xml = userdata;
+    const char *tag = xml_local_name(name);
+    xml->depth++;
+    if (xml->field != XML_NONE) {
+        XML_StopParser(xml->parser, XML_FALSE); /* Captured fields must contain text only. */
+        return;
+    }
+    if (xml->depth == 1) {
+        xml->error = !strcmp(tag, "Error");
+        const char *root = xml->kind == S3_LIST ? "ListBucketResult" :
+                           xml->kind == S3_INITIATED ? "InitiateMultipartUploadResult" :
+                           "CompleteMultipartUploadResult";
+        if (!xml->error && strcmp(tag, root)) XML_StopParser(xml->parser, XML_FALSE);
+        return;
+    }
+    if (xml->error) return;
+    if (xml->kind != S3_LIST && !strcmp(tag, "Error")) {
+        xml->error = true;
+        return;
+    }
+    if (xml->kind == S3_LIST && xml->depth == 2) {
+        if (!strcmp(tag, "Contents") || !strcmp(tag, "CommonPrefixes")) {
+            xml->container_field = !strcmp(tag, "Contents") ? "Key" : "Prefix";
+            xml->container_has_key = false;
+        } else if (!strcmp(tag, "IsTruncated")) xml->field = XML_TRUNCATED;
+        else if (!strcmp(tag, "NextContinuationToken")) xml->field = XML_TOKEN;
+        else if (!strcmp(tag, "EncodingType")) xml->field = XML_ENCODING;
+    } else if (xml->kind == S3_LIST && xml->depth == 3 && xml->container_field &&
+               !strcmp(tag, xml->container_field)) {
+        xml->field = XML_KEY;
+    } else if (xml->depth == 2) {
+        if (xml->kind == S3_INITIATED && !strcmp(tag, "UploadId")) xml->field = XML_UPLOAD_ID;
+        if (xml->kind == S3_COMPLETED && !strcmp(tag, "ETag")) xml->field = XML_ETAG;
+    }
+    if (xml->field != XML_NONE) {
+        xml->field_depth = xml->depth;
+        xml->text.len = 0;
+    }
+}
+
+static void XMLCALL s3_xml_text(void *userdata, const char *text, int len) {
+    s3_xml *xml = userdata;
+    if (xml->field != XML_NONE && (xml->text.len + (size_t)len > 16384 ||
+                                  !mem_append(&xml->text, text, (size_t)len)))
+        XML_StopParser(xml->parser, XML_FALSE);
+}
+
+static void XMLCALL s3_xml_close(void *userdata, const char *name) {
+    (void)name;
+    s3_xml *xml = userdata;
+    bool ok = true;
+    if (xml->field != XML_NONE && xml->field_depth == xml->depth) {
+        const char *text = xml->text.len ? xml->text.data : "";
+        switch (xml->field) {
+        case XML_KEY:
+            ok = !xml->container_has_key && *text &&
+                 xml->key_count < sizeof(xml->keys) / sizeof(xml->keys[0]);
+            if (ok) {
+                char *key = strdup(text);
+                ok = key != NULL;
+                if (ok) xml->keys[xml->key_count++] = key;
+            }
+            xml->container_has_key = ok;
+            break;
+        case XML_TOKEN:
+            ok = !xml->token && *text && (xml->token = strdup(text));
+            break;
+        case XML_TRUNCATED:
+            ok = !xml->truncated_set && (!strcmp(text, "true") || !strcmp(text, "false"));
+            xml->truncated_set = true;
+            xml->truncated = !strcmp(text, "true");
+            break;
+        case XML_ENCODING:
+            ok = !xml->url_encoded && !strcmp(text, "url");
+            xml->url_encoded = ok;
+            break;
+        case XML_UPLOAD_ID:
+            ok = !xml->upload_id && *text && (xml->upload_id = strdup(text));
+            break;
+        case XML_ETAG:
+            if (!xml->etag && xml->text.len) {
+                char *etag = trim_space(xml->text.data);
+                ok = *etag && (xml->etag = strdup(etag));
+            } else {
+                ok = false;
+            }
+            break;
+        case XML_NONE:
+            break;
+        }
+        xml->field = XML_NONE;
+    }
+    if (xml->depth == 2 && xml->container_field) {
+        ok = ok && xml->container_has_key;
+        xml->container_field = NULL;
+    }
+    if (!ok) XML_StopParser(xml->parser, XML_FALSE);
+    xml->depth--;
+}
+
+static void XMLCALL reject_s3_doctype(void *userdata, const char *name, const char *sysid,
+                                     const char *pubid, int internal) {
+    (void)name; (void)sysid; (void)pubid; (void)internal;
+    s3_xml *xml = userdata;
+    XML_StopParser(xml->parser, XML_FALSE);
+}
+
+static int uri_decode_list_key(char *key) {
+    char *out = key;
+    for (const char *in = key; *in; in++) {
+        if (*in == '%') {
+            if (!in[1] || !in[2]) return -EINVAL;
+            int hi = hex_digit(in[1]), lo = hex_digit(in[2]);
+            if (hi < 0 || lo < 0 || (!hi && !lo)) return -EINVAL;
+            *out++ = (char)(hi * 16 + lo);
+            in += 2;
+        } else {
+            *out++ = *in; /* Plus is a literal character in URI-encoded S3 keys. */
+        }
+    }
+    *out = '\0';
     return 0;
 }
 
-static bool xml_find_tag(const char *xml, const char *tag, char *out, size_t cap, const char **next) {
-    if (!xml) return false;
-    char open[64], close[64];
-    snprintf(open, sizeof(open), "<%s>", tag);
-    snprintf(close, sizeof(close), "</%s>", tag);
-    const char *p = strstr(xml, open);
-    if (!p) return false;
-    p += strlen(open);
-    const char *e = strstr(p, close);
-    if (!e) return false;
-    size_t n = (size_t)(e - p);
-    if (n + 1 > cap) n = cap - 1;
-    memcpy(out, p, n);
-    out[n] = '\0';
-    if (next) *next = e + strlen(close);
-    return true;
+/* A well-formed S3 Error is distinct from a missing or malformed reply. */
+static int parse_s3_xml(const mem_buf *body, s3_xml *xml) {
+    if (!body->len) return -EBADMSG;
+    const char *start = body->data;
+    size_t len = body->len;
+    /* S3 may send whitespace while processing CompleteMultipartUpload. */
+    if (xml->kind == S3_COMPLETED) {
+        while (len && strchr(" \t\r\n", *start) && *start) {
+            start++;
+            len--;
+        }
+    }
+    xml->parser = XML_ParserCreateNS(NULL, '|');
+    if (!xml->parser) return -ENOMEM;
+    XML_SetUserData(xml->parser, xml);
+    XML_SetElementHandler(xml->parser, s3_xml_open, s3_xml_close);
+    XML_SetCharacterDataHandler(xml->parser, s3_xml_text);
+    XML_SetStartDoctypeDeclHandler(xml->parser, reject_s3_doctype);
+    bool well_formed = XML_Parse(xml->parser, start, (int)len, XML_TRUE) == XML_STATUS_OK;
+    XML_ParserFree(xml->parser);
+    if (!well_formed) return -EBADMSG;
+    if (xml->error) return -EREMOTEIO;
+    if (xml->kind == S3_INITIATED) return xml->upload_id ? 0 : -EBADMSG;
+    if (xml->kind == S3_COMPLETED) return xml->etag ? 0 : -EBADMSG;
+    if (!xml->truncated_set || (xml->truncated && !xml->token)) return -EBADMSG;
+    if (xml->url_encoded) {
+        for (size_t i = 0; i < xml->key_count; i++) {
+            if (uri_decode_list_key(xml->keys[i]) != 0) return -EBADMSG;
+        }
+    }
+    return 0;
 }
 
 static int s3_object_stat(const char *s3_path, long long *size_out) {
     char key[PATH_MAX];
     if (s3_key_from_path(s3_path, key, sizeof(key)) != 0) return -EINVAL;
-    long code = 0;
-    curl_off_t clen = -1;
-    int rc = s3_signed_request("HEAD", key, NULL, NULL, NULL, NULL, NULL, &clen, &code);
-    if (rc != 0) {
-        if (code == 404) return -ENOENT;
-        return -EIO;
-    }
-    if (size_out) *size_out = (clen >= 0) ? (long long)clen : 0;
+    s3_request request = { .method = "HEAD", .key = key };
+    s3_response response = {0};
+    int rc = s3_signed_request(&request, &response);
+    if (rc != 0) return rc;
+    if (response.status == 404) return -ENOENT;
+    if (response.status != 200) return -EIO;
+    if (size_out) *size_out = response.content_length >= 0 ? (long long)response.content_length : 0;
     return 0;
+}
+
+static int s3_list_page(const char *prefix, const char *delimiter, const char *token,
+                        bool probe, s3_xml *xml) {
+    char *enc_prefix = uri_encode(prefix, false, false);
+    char *enc_delimiter = delimiter ? uri_encode(delimiter, false, false) : NULL;
+    char *enc_token = token ? uri_encode(token, false, false) : NULL;
+    char *query = NULL;
+    mem_buf body = {0};
+    int rc = -ENOMEM;
+    if (!enc_prefix || (delimiter && !enc_delimiter) || (token && !enc_token)) goto done;
+    /* SigV4 sorts query parameter names after encoding. */
+    if (asprintf(&query, "%s%s%s%s%s%sencoding-type=url&list-type=2&%sprefix=%s",
+                 token ? "continuation-token=" : "", token ? enc_token : "", token ? "&" : "",
+                 delimiter ? "delimiter=" : "", delimiter ? enc_delimiter : "", delimiter ? "&" : "",
+                 probe ? "max-keys=1&" : "", enc_prefix) < 0) goto done;
+    s3_request request = { .method = "GET", .query = query };
+    s3_response response = { .body = &body };
+    rc = s3_signed_request(&request, &response);
+    if (rc == 0) rc = response.status == 200 ? parse_s3_xml(&body, xml) : -EIO;
+
+done:
+    free(query);
+    free(enc_prefix);
+    free(enc_delimiter);
+    free(enc_token);
+    free(body.data);
+    return rc;
 }
 
 static bool s3_prefix_exists(const char *s3_prefix) {
     char key_prefix[PATH_MAX];
     if (s3_key_from_path(s3_prefix, key_prefix, sizeof(key_prefix)) != 0) return false;
-
-    char enc_prefix[PATH_MAX * 3 + 1];
-    url_encode(key_prefix, enc_prefix, sizeof(enc_prefix));
-
-    char query[4096];
-    int len = snprintf(query, sizeof(query), "?list-type=2&max-keys=1&prefix=%s", enc_prefix);
-    if (len < 0 || (size_t)len >= sizeof(query)) return false;
-
-    mem_buf resp = {0};
-    long code = 0;
-    int rc = s3_signed_request("GET", NULL, query, NULL, NULL, &resp, NULL, NULL, &code);
-    if (rc != 0) {
-        free(resp.data);
-        return false;
-    }
-
-    bool found = (resp.data && strstr(resp.data, "<Key>") != NULL);
-    free(resp.data);
+    s3_xml xml = { .kind = S3_LIST };
+    bool found = s3_list_page(key_prefix, NULL, NULL, true, &xml) == 0 && xml.key_count > 0;
+    free_s3_xml(&xml);
     return found;
 }
 
-/* ============================================================
- * S3 (REAL)
- * ============================================================ */
+static int s3_list_prefix_impl(const char *fuse_path, const char *delimiter,
+                               int (*cb)(const char *, void *), void *arg) {
+    char prefix[PATH_MAX];
+    if (s3_key_from_path(fuse_path, prefix, sizeof(prefix)) != 0) return -EINVAL;
+    char *token = NULL;
+    int rc;
+    do {
+        s3_xml xml = { .kind = S3_LIST };
+        rc = s3_list_page(prefix, delimiter, token, false, &xml);
+        if (rc == 0 && xml.truncated && token && !strcmp(token, xml.token)) rc = -EBADMSG;
+        for (size_t i = 0; rc == 0 && i < xml.key_count; i++) {
+            const char *key = xml.keys[i];
+            char abs[PATH_MAX];
+            if (!valid_relative_path(key, true) || strncmp(key, prefix, strlen(prefix))) {
+                rc = -EINVAL;
+            } else if (append_path(cfg()->mount, key, abs, sizeof(abs)) != 0) {
+                rc = -ENAMETOOLONG;
+            } else if (cb) {
+                rc = cb(abs, arg);
+            }
+        }
+        free(token);
+        token = NULL;
+        if (rc == 0 && xml.truncated) {
+            token = xml.token;
+            xml.token = NULL;
+        }
+        free_s3_xml(&xml);
+    } while (token);
+    return rc;
+}
 
-static int s3_download(const char *s3_path, const char *local) {
+static int s3_download(const char *s3_path, const char *local, file_fingerprint *content) {
     char key[PATH_MAX];
     if (s3_key_from_path(s3_path, key, sizeof(key)) != 0) return -EINVAL;
     for (int attempt = 0; attempt < cfg()->download_retries; attempt++) {
@@ -1031,10 +1342,26 @@ static int s3_download(const char *s3_path, const char *local) {
             unlink(tmp);
             return -error;
         }
-        long code = 0;
-        int rc = s3_signed_request("GET", key, NULL, file, NULL, NULL, NULL, NULL, &code);
+        download_sink sink = { .file = file };
+        if (content) {
+            sink.digest = EVP_MD_CTX_new();
+            if (!sink.digest || EVP_DigestInit_ex(sink.digest, EVP_sha256(), NULL) != 1) {
+                EVP_MD_CTX_free(sink.digest);
+                fclose(file);
+                unlink(tmp);
+                return -EIO;
+            }
+        }
+        s3_request request = { .method = "GET", .key = key, .download = &sink };
+        s3_response response = {0};
+        int rc = s3_signed_request(&request, &response);
+        if (rc == 0 && response.status == 200 && content) {
+            content->size = ftello(file);
+            if (content->size < 0 || !finish_sha256(sink.digest, content->sha256)) rc = -EIO;
+        }
+        EVP_MD_CTX_free(sink.digest);
         if (fclose(file) != 0) rc = -EIO;
-        if (rc == 0 && code == 200) {
+        if (rc == 0 && response.status == 200) {
             if (rename(tmp, local) == 0) return 0;
             rc = -errno;
             unlink(tmp);
@@ -1042,123 +1369,216 @@ static int s3_download(const char *s3_path, const char *local) {
         }
         unlink(tmp);
         if (rc == -EINTR) return rc;
-        if (code == 404) return -ENOENT;
+        if (response.status == 404) return -ENOENT;
     }
     return -EIO;
 }
 
-static int s3_upload(const char *fuse_path, const char *local) {
+static bool s3_transient(const s3_response *response) {
+    if (response->read_error) return false;
+    switch (response->status) {
+    case 408: case 429: case 500: case 502: case 503: case 504:
+        return true;
+    }
+    switch (response->transport) {
+    case CURLE_COULDNT_RESOLVE_PROXY: case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_CONNECT: case CURLE_OPERATION_TIMEDOUT: case CURLE_GOT_NOTHING:
+    case CURLE_SEND_ERROR: case CURLE_RECV_ERROR: case CURLE_PARTIAL_FILE:
+    case CURLE_HTTP2: case CURLE_HTTP2_STREAM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static int s3_put(const char *key, const char *query, upload_range range,
+                  char etag[S3_ETAG_CAP]) {
+    s3_request request = { .method = "PUT", .key = key, .query = query, .upload = &range };
+    for (int attempt = 0; attempt < cfg()->download_retries; attempt++) {
+        s3_response response = {0};
+        int rc = s3_signed_request(&request, &response);
+        if (rc == 0 && response.status == 200) {
+            if (etag) {
+                if (!response.etag[0] || response.etag_invalid) return -EBADMSG;
+                memcpy(etag, response.etag, S3_ETAG_CAP);
+            }
+            return 0;
+        }
+        if (rc == -EINTR || transfer_cancelled()) return -EINTR;
+        if (!s3_transient(&response) || attempt + 1 == cfg()->download_retries)
+            return rc != 0 ? rc : -EIO;
+        usleep(100000);
+    }
+    return -EIO;
+}
+
+#ifndef S3_MULTIPART_PART_SIZE
+#define S3_MULTIPART_PART_SIZE (INT64_C(64) * 1024 * 1024)
+#endif
+#define S3_MAX_PARTS 10000
+#define S3_MAX_PART_SIZE (INT64_C(5) * 1024 * 1024 * 1024)
+/* A conservative object limit for compatibility with older S3 providers. */
+#define S3_MAX_OBJECT_SIZE (INT64_C(5) * 1024 * 1024 * 1024 * 1024)
+
+typedef struct {
+    off_t part_size;
+    unsigned part_count;
+} multipart_plan;
+
+static int plan_multipart(off_t size, multipart_plan *plan) {
+    if (size <= 0 || size > S3_MAX_OBJECT_SIZE) return -EFBIG;
+    off_t part_size = size / S3_MAX_PARTS + (size % S3_MAX_PARTS != 0);
+    if (part_size < S3_MULTIPART_PART_SIZE) part_size = S3_MULTIPART_PART_SIZE;
+    if (part_size > S3_MAX_PART_SIZE) return -EFBIG;
+    plan->part_size = part_size;
+    plan->part_count = (unsigned)(size / part_size + (size % part_size != 0));
+    return 0;
+}
+
+static bool append_part_etag(mem_buf *xml, unsigned part, const char *etag) {
+    const char head[] = "<Part><ETag>";
+    if (!mem_append(xml, head, sizeof(head) - 1)) return false;
+    for (const char *p = etag; *p; p++) {
+        const char *entity = NULL;
+        switch (*p) {
+        case '&': entity = "&amp;"; break;
+        case '<': entity = "&lt;"; break;
+        case '>': entity = "&gt;"; break;
+        }
+        if (!mem_append(xml, entity ? entity : p, entity ? strlen(entity) : 1)) return false;
+    }
+    char tail[64];
+    int n = snprintf(tail, sizeof(tail), "</ETag><PartNumber>%u</PartNumber></Part>", part);
+    return n > 0 && (size_t)n < sizeof(tail) && mem_append(xml, tail, (size_t)n);
+}
+
+static void abort_multipart(const char *key, const char *upload_query) {
+    /* The caller only supplies a query containing a known, nonempty upload ID.
+     * This DELETE applies to the incomplete upload, never to the object. */
+    s3_request request = { .method = "DELETE", .key = key, .query = upload_query,
+                           .abort_upload = true };
+    s3_response response = {0};
+    int rc = s3_signed_request(&request, &response);
+    if (rc != 0 || (response.status != 204 && response.status != 404)) {
+        log_warn("multipart abort unconfirmed for %s (HTTP %ld). Provider lifecycle cleanup may be needed",
+                 key, response.status);
+    }
+}
+
+static bool s3_definitive_rejection(const s3_response *response) {
+    return response->transport == CURLE_OK && response->status >= 400 &&
+           response->status < 500 && !s3_transient(response);
+}
+
+static int s3_multipart(const char *key, int fd, off_t size, const multipart_plan *plan) {
+    mem_buf body = {0}, manifest = {0};
+    char *encoded_id = NULL, *upload_query = NULL;
+    bool abort_on_exit = false;
+    const char root_open[] = "<CompleteMultipartUpload>";
+    const char root_close[] = "</CompleteMultipartUpload>";
+    if (!mem_append(&manifest, root_open, sizeof(root_open) - 1)) return -ENOMEM;
+
+    s3_request create = { .method = "POST", .key = key, .query = "uploads=" };
+    s3_response created = { .body = &body };
+    s3_xml initiation = { .kind = S3_INITIATED };
+    int rc = s3_signed_request(&create, &created);
+    int parsed = created.status == 200 ? parse_s3_xml(&body, &initiation) : -EBADMSG;
+    free(body.data);
+    body = (mem_buf){0};
+    if (parsed == 0) {
+        encoded_id = uri_encode(initiation.upload_id, false, false);
+        if (encoded_id && asprintf(&upload_query, "uploadId=%s", encoded_id) >= 0) {
+            abort_on_exit = true;
+        } else {
+            log_warn("cannot construct multipart cleanup request for %s", key);
+            rc = -ENOMEM;
+        }
+    }
+    free_s3_xml(&initiation);
+    if (rc != 0 || parsed != 0) {
+        if (created.attempted && !abort_on_exit && parsed != -EREMOTEIO &&
+            !s3_definitive_rejection(&created)) {
+            log_warn("multipart initiation outcome unknown for %s. Provider lifecycle cleanup may be needed", key);
+        } else if (rc == 0) {
+            log_warn("multipart initiation rejected for %s (HTTP %ld)", key, created.status);
+        }
+        if (rc == 0) rc = -EIO;
+        goto done;
+    }
+
+    off_t offset = 0;
+    for (unsigned part = 1; part <= plan->part_count; part++) {
+        char *query = NULL;
+        if (asprintf(&query, "partNumber=%u&%s", part, upload_query) < 0) {
+            rc = -ENOMEM;
+            goto done;
+        }
+        off_t length = size - offset;
+        if (length > plan->part_size) length = plan->part_size;
+        char etag[S3_ETAG_CAP];
+        rc = s3_put(key, query, (upload_range){ .fd = fd, .offset = offset, .size = length }, etag);
+        free(query);
+        if (rc != 0) {
+            log_warn("multipart part %u failed for %s", part, key);
+            goto done;
+        }
+        if (!append_part_etag(&manifest, part, etag)) {
+            rc = -ENOMEM;
+            goto done;
+        }
+        offset += length;
+    }
+    if (!mem_append(&manifest, root_close, sizeof(root_close) - 1)) {
+        rc = -ENOMEM;
+        goto done;
+    }
+
+    s3_request complete = { .method = "POST", .key = key, .query = upload_query, .xml = &manifest };
+    s3_response completed = { .body = &body };
+    s3_xml completion = { .kind = S3_COMPLETED };
+    rc = s3_signed_request(&complete, &completed);
+    parsed = completed.status == 200 ? parse_s3_xml(&body, &completion) : -EBADMSG;
+    free_s3_xml(&completion);
+    if (rc == 0 && parsed == 0) {
+        abort_on_exit = false;
+    } else if (completed.attempted && !(rc == 0 && parsed == -EREMOTEIO) &&
+               !s3_definitive_rejection(&completed)) {
+        log_warn("multipart completion outcome unknown for %s. Provider lifecycle cleanup may be needed", key);
+        /* Cancellation still gets one best-effort abort of a known upload ID.
+         * Otherwise leave an ambiguous completion to provider cleanup. */
+        abort_on_exit = rc == -EINTR;
+        if (rc == 0) rc = -EIO;
+    } else if (rc == 0) {
+        log_warn("multipart completion rejected for %s (HTTP %ld)", key, completed.status);
+        rc = -EIO;
+    }
+
+done:
+    if (abort_on_exit) abort_multipart(key, upload_query);
+    free(encoded_id);
+    free(upload_query);
+    free(body.data);
+    free(manifest.data);
+    return rc;
+}
+
+static int s3_upload(const char *fuse_path, int fd) {
     char key[PATH_MAX];
     if (s3_key_from_path(fuse_path, key, sizeof(key)) != 0) return -EINVAL;
-    int retries = (cfg()->download_retries > 0) ? cfg()->download_retries : 5;
-    for (int attempt = 0; attempt < retries; attempt++) {
-        if (transfer_cancelled()) return -EINTR;
-        long code = 0;
-        int rc = s3_signed_request("PUT", key, NULL, NULL, local, NULL, NULL, NULL, &code);
-        if (rc == -EINTR) return -EINTR;
-        if (rc == 0) return 0;
-        if (attempt + 1 < retries) usleep(100000);
+    if (!key[0] || strlen(key) > 1024) return -ENAMETOOLONG;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -errno;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return -EINVAL;
+    if (st.st_size < S3_MULTIPART_PART_SIZE)
+        return s3_put(key, NULL, (upload_range){ .fd = fd, .size = st.st_size }, NULL);
+
+    multipart_plan plan;
+    int rc = plan_multipart(st.st_size, &plan);
+    if (rc != 0) {
+        log_warn("file size %lld exceeds BucketFS multipart limits for %s", (long long)st.st_size, key);
+        return rc;
     }
-    return -EIO;
-}
-
-static int s3_list_prefix_impl(const char *fuse_path,
-                               const char *delimiter,
-                               int (*cb)(const char *, void *),
-                               void *arg) {
-    char key_prefix[PATH_MAX];
-    if (s3_key_from_path(fuse_path, key_prefix, sizeof(key_prefix)) != 0) return -EINVAL;
-
-    char enc_prefix[PATH_MAX * 3 + 1];
-    url_encode(key_prefix, enc_prefix, sizeof(enc_prefix));
-
-    char cont_token[1024] = {0};
-    bool truncated = false;
-
-    do {
-        char enc_token[sizeof(cont_token) * 3 + 1];
-        char enc_delim[32];
-        url_encode(cont_token, enc_token, sizeof(enc_token));
-        url_encode(delimiter ? delimiter : "", enc_delim, sizeof(enc_delim));
-        char query[4096];
-        int len = snprintf(query, sizeof(query), "?%s%s%s%s%s%slist-type=2&prefix=%s",
-                           *enc_token ? "continuation-token=" : "", enc_token, *enc_token ? "&" : "",
-                           *enc_delim ? "delimiter=" : "", enc_delim, *enc_delim ? "&" : "", enc_prefix);
-        if (len < 0 || (size_t)len >= sizeof(query)) return -ENAMETOOLONG;
-
-        mem_buf resp = {0};
-        long code = 0;
-        int rc = s3_signed_request("GET", NULL, query, NULL, NULL, &resp, NULL, NULL, &code);
-        if (rc != 0) {
-            free(resp.data);
-            return rc;
-        }
-
-        const char *p = resp.data;
-        char key[PATH_MAX];
-        while (xml_find_tag(p, "Key", key, sizeof(key), &p)) {
-            if (!valid_relative_path(key, true) || strncmp(key, key_prefix, strlen(key_prefix))) {
-                free(resp.data);
-                return -EINVAL;
-            }
-            char abs[PATH_MAX];
-            if (append_path(cfg()->mount, key, abs, sizeof(abs)) != 0) {
-                free(resp.data);
-                return -ENAMETOOLONG;
-            }
-            if (cb) {
-                int cb_rc = cb(abs, arg);
-                if (cb_rc != 0) {
-                    free(resp.data);
-                    return cb_rc;
-                }
-            }
-        }
-        if (delimiter && delimiter[0]) {
-            const char *pp = resp.data;
-            while (xml_find_tag(pp, "Prefix", key, sizeof(key), &pp)) {
-                if (!*key) continue;
-                if (!valid_relative_path(key, true) || strncmp(key, key_prefix, strlen(key_prefix))) {
-                    free(resp.data);
-                    return -EINVAL;
-                }
-                char abs[PATH_MAX];
-                if (append_path(cfg()->mount, key, abs, sizeof(abs)) != 0) {
-                    free(resp.data);
-                    return -ENAMETOOLONG;
-                }
-                if (cb) {
-                    int cb_rc = cb(abs, arg);
-                    if (cb_rc != 0) {
-                        free(resp.data);
-                        return cb_rc;
-                    }
-                }
-            }
-        }
-
-        char val[32];
-        if (!resp.data || !strstr(resp.data, "</ListBucketResult>") ||
-            !xml_find_tag(resp.data, "IsTruncated", val, sizeof(val), NULL) ||
-            (strcmp(val, "true") != 0 && strcmp(val, "false") != 0)) {
-            free(resp.data);
-            return -EIO;
-        }
-        truncated = !strcmp(val, "true");
-        if (truncated) {
-            char token[sizeof(cont_token)];
-            if (!xml_find_tag(resp.data, "NextContinuationToken", token, sizeof(token), NULL) ||
-                !token[0] || strlen(token) == sizeof(token) - 1 || !strcmp(cont_token, token)) {
-                free(resp.data);
-                return -EIO;
-            }
-            memcpy(cont_token, token, strlen(token) + 1);
-        }
-
-        free(resp.data);
-    } while (truncated);
-
-    return 0;
+    return s3_multipart(key, fd, st.st_size, &plan);
 }
 
 static int s3_list_prefix(const char *fuse_path,
@@ -1223,20 +1643,41 @@ static int populate_placeholders(const char *fuse_path) {
  * WORKDIR PREFETCH
  * ============================================================ */
 
-static int prefetch_one(const char *path, void *arg) {
-    const char *marker = arg;
-    if (marker && !strcmp(path, marker)) return 0;
-    size_t n = strlen(path);
-    if (n > 0 && path[n - 1] == '/') {
-        char fuse_dir[PATH_MAX];
-        char local_dir[PATH_MAX];
-        fuse_path_from_s3(path, fuse_dir, sizeof(fuse_dir));
-        if (local_path(fuse_dir, local_dir) != 0) return -ENAMETOOLONG;
-        return mkdir_p(local_dir);
+static int compare_baseline_keys(const void *a, const void *b) {
+    return strcmp(((const baseline_entry *)a)->key, ((const baseline_entry *)b)->key);
+}
+
+static int record_baseline(bucket_ctx *ctx, const char *key, const file_fingerprint *content) {
+    if (ctx->baseline_len == ctx->baseline_cap) {
+        size_t cap = ctx->baseline_cap ? ctx->baseline_cap * 2 : 64;
+        if (cap <= ctx->baseline_len || cap > SIZE_MAX / sizeof(*ctx->baseline)) return -ENOMEM;
+        baseline_entry *entries = realloc(ctx->baseline, cap * sizeof(*entries));
+        if (!entries) return -ENOMEM;
+        ctx->baseline = entries;
+        ctx->baseline_cap = cap;
     }
-    char fuse_path[PATH_MAX];
+    char *copy = strdup(key);
+    if (!copy) return -ENOMEM;
+    ctx->baseline[ctx->baseline_len++] = (baseline_entry){ .key = copy, .content = *content };
+    return 0;
+}
+
+static int prefetch_one(const char *path, void *arg) {
+    bucket_ctx *ctx = arg;
+    char fuse_path[PATH_MAX], local[PATH_MAX];
     fuse_path_from_s3(path, fuse_path, sizeof(fuse_path));
-    int rc = ensure_cached_any(fuse_path);
+    if (local_path(fuse_path, local) != 0) return -ENAMETOOLONG;
+    size_t n = strlen(path);
+    if (n > 0 && path[n - 1] == '/') return mkdir_p(local);
+
+    char key[PATH_MAX];
+    int rc = s3_key_from_path(path, key, sizeof(key));
+    if (rc != 0) return rc;
+    rc = ensure_parent(local);
+    if (rc != 0) return rc;
+    file_fingerprint content;
+    rc = s3_download(path, local, &content);
+    if (rc == 0) rc = record_baseline(ctx, key, &content);
     if (rc != 0) log_warn("prefetch failed %s rc=%d", path, rc);
     return rc;
 }
@@ -1252,13 +1693,15 @@ static int prefetch_workdir(void) {
         s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir)) != 0) return -ENAMETOOLONG;
     int rc = mkdir_p(local_dir);
     if (rc != 0) return rc;
-    char marker[PATH_MAX] = "";
-    if (cfg()->lastuploadfile[0]) {
-        int len = snprintf(marker, sizeof(marker), "%s%s", s3_dir, cfg()->lastuploadfile);
-        if (len < 0 || (size_t)len >= sizeof(marker)) return -ENAMETOOLONG;
-    }
-    rc = s3_list_prefix(s3_dir, prefetch_one, marker);
+    bucket_ctx *ctx = current_ctx();
+    rc = s3_list_prefix(s3_dir, prefetch_one, ctx);
     if (rc != 0) return rc;
+    if (ctx->baseline_len > 1) {
+        qsort(ctx->baseline, ctx->baseline_len, sizeof(*ctx->baseline), compare_baseline_keys);
+        for (size_t i = 1; i < ctx->baseline_len; i++) {
+            if (!compare_baseline_keys(&ctx->baseline[i - 1], &ctx->baseline[i])) return -EBADMSG;
+        }
+    }
     log_info("workdir prefetch finished");
     return 0;
 }
@@ -1938,23 +2381,70 @@ static int quiesce(bucket_runtime *rts, size_t count, int stop_write) {
     return rc;
 }
 
-/* A configured marker is excluded from prefetch and is never synthesized here. */
+/* The exact marker path bypasses incremental comparison and uploads last. */
 typedef struct {
     const char *workdir;
     const char *marker;
     int marker_fd;
 } commit_state;
 
-static int upload_file(int fd, const char *workdir, const char *relative) {
-    if (termination_requested()) return -1;
-    char key[PATH_MAX], source[64];
-    int n = snprintf(key, sizeof(key), "%s/%s", workdir, relative);
-    if (n < 0 || (size_t)n >= sizeof(key)) return -1;
-    snprintf(source, sizeof(source), "/proc/self/fd/%d", fd);
-    log_info("upload %s", key);
-    int rc = s3_upload(key, source);
-    if (rc != 0) log_warn("upload failed: %s (%d)", key, rc);
+static int upload_file(int fd, const char *path) {
+    if (termination_requested()) return -EINTR;
+    log_info("upload %s", path);
+    int rc = s3_upload(path, fd);
+    if (rc != 0) log_warn("upload failed: %s (%d)", path, rc);
     return rc;
+}
+
+static int hash_open_file(int fd, const struct stat *before, unsigned char sha256[SHA256_DIGEST_LENGTH]) {
+    EVP_MD_CTX *digest = EVP_MD_CTX_new();
+    if (!digest) return -ENOMEM;
+    int rc = EVP_DigestInit_ex(digest, EVP_sha256(), NULL) == 1 ? 0 : -EIO;
+    unsigned char buf[64 * 1024];
+    for (off_t offset = 0; rc == 0 && offset < before->st_size;) {
+        if (termination_requested()) {
+            rc = -EINTR;
+            break;
+        }
+        off_t remaining = before->st_size - offset;
+        size_t want = remaining < (off_t)sizeof(buf) ? (size_t)remaining : sizeof(buf);
+        ssize_t n = pread(fd, buf, want, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 || EVP_DigestUpdate(digest, buf, (size_t)n) != 1) rc = -EIO;
+        else offset += n;
+    }
+    struct stat after;
+    if (rc == 0 && (fstat(fd, &after) != 0 || before->st_size != after.st_size ||
+                    before->st_mtim.tv_sec != after.st_mtim.tv_sec ||
+                    before->st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+                    before->st_ctim.tv_sec != after.st_ctim.tv_sec ||
+                    before->st_ctim.tv_nsec != after.st_ctim.tv_nsec ||
+                    !finish_sha256(digest, sha256))) rc = -EIO;
+    EVP_MD_CTX_free(digest);
+    return rc;
+}
+
+static int sync_file(int fd, const struct stat *st, const char *workdir, const char *relative) {
+    char path[PATH_MAX], key[PATH_MAX];
+    int rc = append_path(workdir, relative, path, sizeof(path));
+    if (rc != 0) return rc;
+    rc = s3_key_from_path(path, key, sizeof(key));
+    if (rc != 0) return rc;
+
+    const bucket_ctx *ctx = current_ctx();
+    baseline_entry needle = { .key = key };
+    const baseline_entry *entry = ctx->baseline_len ?
+        bsearch(&needle, ctx->baseline, ctx->baseline_len, sizeof(*entry), compare_baseline_keys) : NULL;
+    if (entry && entry->content.size == st->st_size) {
+        unsigned char sha256[SHA256_DIGEST_LENGTH];
+        rc = hash_open_file(fd, st, sha256);
+        if (rc != 0) {
+            log_warn("cannot compare local contents: %s (%d)", path, rc);
+            return rc;
+        }
+        if (!memcmp(entry->content.sha256, sha256, sizeof(sha256))) return 0;
+    }
+    return upload_file(fd, path);
 }
 
 static int commit_directory(int fd, const char *relative, commit_state *state) {
@@ -2004,7 +2494,7 @@ static int commit_directory(int fd, const char *relative, commit_state *state) {
             state->marker_fd = item;
             continue;
         } else {
-            rc = upload_file(item, state->workdir, child);
+            rc = sync_file(item, &opened, state->workdir, child);
         }
         close(item);
         if (rc != 0) break;
@@ -2028,7 +2518,11 @@ static int commit_bucket(bucket_runtime *rt) {
     close(fd);
     if (rc == 0 && termination_requested()) rc = -1;
     if (state.marker_fd >= 0) {
-        if (rc == 0) rc = upload_file(state.marker_fd, state.workdir, state.marker);
+        if (rc == 0) {
+            char path[PATH_MAX];
+            rc = append_path(state.workdir, state.marker, path, sizeof(path));
+            if (rc == 0) rc = upload_file(state.marker_fd, path);
+        }
         close(state.marker_fd);
     }
     if (rc != 0) log_warn("commit failed for %s", cfg()->bucket);
@@ -2259,6 +2753,8 @@ cleanup:
             if (rt->cache_fd >= 0) close(rt->cache_fd);
             if (rt->mount_fd >= 0) close(rt->mount_fd);
             dir_cache_free(&rt->ctx);
+            for (size_t j = 0; j < rt->ctx.baseline_len; j++) free(rt->ctx.baseline[j].key);
+            free(rt->ctx.baseline);
         }
         free(rts);
     }
