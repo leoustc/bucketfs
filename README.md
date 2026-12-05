@@ -1,216 +1,157 @@
 # BucketFS
 
-**Persistent object storage. Disposable POSIX execution. Explicit commit.**
+BucketFS — A simple, scalable, and high-performance storage adapter for disposable high-performance computing.
 
-BucketFS turns an S3-compatible bucket into a local filesystem for scientific
-workflows, HPC, batch jobs and AI data processing. Applications read ordinary
-filesystem paths, compute in a native writable workdir, and publish results to
-object storage when the workload ends.
+All persistent state lives in object storage. Compute instances and their local
+filesystems are disposable. Each job starts from S3, computes locally, commits
+durable results, and can then discard its execution environment. Temporary
+in-run data becomes durable only when published successfully. There is no local
+recovery journal.
 
-BucketFS is a **stateless, transactional filesystem**. S3 is the authoritative
-persistent store. Local files are temporary; each start initializes a fresh
-execution environment. There is no persistent local recovery journal or
-continuous write-through synchronization.
+## Key Features
 
-## How it works
+1. **S3-scale global filesystem namespace.** Map globally addressable S3
+   objects to ordinary POSIX paths on compute instances. FUSE fetches input
+   contents on demand, so starting a job requires no copy of the entire
+   namespace. Each instance has its own view, without cross-host POSIX coherence.
+2. **Multiple bucket support.** One INI configuration exposes several buckets
+   at `/<bucket>`. Each bucket can have a native writable workdir. Omit the
+   workdir for a read-only bucket.
+3. **Multi-vendor S3 support.** Mix S3-compatible providers in one instance.
+   Set the endpoint, signing region, credentials, and addressing mode
+   independently for each bucket.
 
-1. **Start:** initialize a fresh cache for each bucket and prefetch the
-   configured workdir. Mount the bucket through FUSE and bind-mount the
-   workdir from the local filesystem.
-2. **Run:** browse the read-only namespace and download file contents on
-   demand. Within the workdir, applications use native local POSIX operations.
-3. **Commit:** after the application finishes and closes its files, gracefully
-   stop BucketFS. Eligible regular files from the workdir are uploaded to S3.
-   The intended protocol publishes the configured completion file last, only
-   after all preceding uploads have succeeded.
-4. **Restart:** discard the old local environment and initialize from S3.
-   Failed workloads are rerun; BucketFS does not recover them from local state.
+**Simple** means configure, start, compute, and commit. **Scalable** means
+independent compute instances can share S3-backed input and write to separate
+prefixes. **High-performance** refers to native local filesystem I/O in the
+writable workdir, lazy input retrieval, and deferred output uploads.
 
-Metadata requests and directory listings may contact S3. The local data path
-does not require an S3 request for each application read or write. See
-[Architecture](ARCHITECTURE.md) for the transaction contract and current
-implementation limitations.
+## Quickstart
 
-## Build and install
+### 1. Configure
 
-On a compatible Debian or Ubuntu system, install the build dependencies:
+Both commands default to `/etc/bucketfs/config` and accept `-f <config>`.
+For a new setup, copy the packaged sample and edit it with your provider
+settings. Keep populated configs private, at mode `0600`, and out of Git.
 
-```bash
-sudo apt-get update
-sudo apt-get install build-essential pkg-config libfuse3-dev libcurl4-openssl-dev libssl-dev
-make build
-```
-
-This produces versioned and convenience Debian packages in `build/`.
-Install a trusted, verified package:
-
-```bash
-sudo apt install ./build/bucketfs_amd64.deb
-```
-
-A binary package may also be available from the project's GitHub Releases
-page. Build from reviewed source rather than relying on older packages.
-
-For a first-time configuration, copy the installed sample (do not overwrite
-an existing configuration):
-
-```bash
+```sh
 sudo install -d -m 0750 /etc/bucketfs
-sudo install -m 0600 /etc/bucketfs/config.sample /etc/bucketfs/bucketfs.conf
-sudoedit /etc/bucketfs/bucketfs.conf
+sudo test -e /etc/bucketfs/config ||
+    sudo install -m 0600 /usr/share/doc/bucketfs/config.sample /etc/bucketfs/config
+sudoedit /etc/bucketfs/config
 ```
 
-The systemd service reads `/etc/bucketfs/bucketfs.conf`. Keep this file
-root-owned, mode `0600`, and out of source control.
-
-## Configure bucketfs.conf
-
-The configuration uses INI syntax: one section per bucket. The mount point is
-derived from the bucket name as `/<bucket>`; it is not a separate setting.
-The following example exposes a read-only reference dataset and a writable
-workdir scoped to one job. Replace the endpoint, region, bucket names and
-credential placeholders with your own values.
+This example uses placeholder endpoints for AWS-style, OCI-compatible, and
+other S3-compatible providers. Use your providers' actual connection settings.
+Bucket names must be unique on each host because they identify both the mount
+and its local cache. Assign a separate writable S3 prefix to each writer.
 
 ```ini
-[reference]
+[aws-input]
 bucket = reference-data
-endpoint = https://s3.amazonaws.com
-region = us-east-1
+endpoint = https://s3.aws.example
+region = AWS_REGION
 aws_access_key_id = REPLACE_WITH_ACCESS_KEY_ID
 aws_secret_access_key = REPLACE_WITH_SECRET_ACCESS_KEY
-s3PathStyleAccess = true
-cachepath = /tmp/bucketfs
-download_retries = 5
+s3PathStyleAccess = false
 
-[workflow]
-bucket = workflow-data
-endpoint = https://s3.amazonaws.com
-region = us-east-1
+[oci-input]
+bucket = model-data
+endpoint = https://s3.oci.example
+region = OCI_REGION
 aws_access_key_id = REPLACE_WITH_ACCESS_KEY_ID
 aws_secret_access_key = REPLACE_WITH_SECRET_ACCESS_KEY
 s3PathStyleAccess = true
-cachepath = /tmp/bucketfs
-download_retries = 5
-workdir = /workflow-data/jobs/job-001
+
+[outputs]
+bucket = workflow-data
+endpoint = https://objects.provider.example
+region = STORAGE_REGION
+aws_access_key_id = REPLACE_WITH_ACCESS_KEY_ID
+aws_secret_access_key = REPLACE_WITH_SECRET_ACCESS_KEY
+s3PathStyleAccess = true
+workdir = /workflow-data/jobs/attempt-001
 lastuploadfile = .exitcode
 ```
 
-| Setting | Required / default | Meaning |
-| --- | --- | --- |
-| Section name | Required; use unique names | Configuration label. |
-| `bucket` | Defaults to section name | S3 bucket name; also determines mount path. Use unique bucket names on the host. |
-| `endpoint` | Required | S3 API endpoint, preferably HTTPS. Use the endpoint specified by your storage provider. |
-| `region` | Required | Region used to sign requests; match the provider's configuration. |
-| `aws_access_key_id` | Required | S3-compatible access key ID. |
-| `aws_secret_access_key` | Required | S3-compatible secret access key. |
-| `s3PathStyleAccess` | `true` | `true`: bucket in URL path; `false`: bucket in hostname. Choose the mode supported by the provider. |
-| `cachepath` | `/tmp/bucketfs` | Local base directory; each bucket uses `<cachepath>/.<bucket>`. |
-| `workdir` | Unset (read-only) | Absolute path to a subdirectory inside the bucket mount. This prefix is prefetched and becomes the writable local workdir. |
-| `download_retries` | `5` | Positive integer: transfer attempts. The current implementation uses it for downloads and uploads. |
-| `lastuploadfile` | `.exitcode` | Completion file relative to the workdir. An explicit empty value disables special last-file ordering. |
+### 2. Start
 
-Omit `workdir` for a read-only mount; no files are uploaded for that bucket.
-For writable use, choose a proper subdirectory, not `/` or the bucket mount
-root itself. For example, `/workflow-data/jobs/job-001` maps to the S3
-prefix `jobs/job-001/` within the `workflow-data` bucket.
-With `lastuploadfile = .exitcode`, the completion object is
-`jobs/job-001/.exitcode`. Nested relative marker paths such as
-`status/done.json` are also possible. Do not use absolute or parent-directory
-paths for the marker. The application, not BucketFS, creates that file.
-
-Sections with missing required connection settings may be skipped in the
-current implementation; verify all expected mounts before running jobs.
-For service operation use a private, service-owned cache location with
-adequate free space. Treat all cache contents as disposable. Use separate
-least-privilege credentials for input buckets and writable prefixes; normal
-upload-only operation does not require remote delete permission.
-
-## Run a workflow
-
-Start the service and verify that your mounts and writable bind mount exist:
-
-```bash
-sudo systemctl start bucketfs.service
-sudo systemctl status bucketfs.service
-findmnt /reference-data
-findmnt /workflow-data/jobs/job-001
+```sh
+bucketfs start
 ```
 
-Run the application with the workdir as its working directory. In this
-illustrative shell sequence, record the actual application exit status after
-it has closed its outputs:
+BucketFS prepares fresh scratch, prefetches each configured workdir, and
+returns success when all mounts are ready. Linux needs FUSE3, `/dev/fuse`,
+and kernel 5.6 or later. Mountpoints must be empty. Native writable binds
+require mount privileges, typically root. Use the same unchanged config,
+effective user, and mount namespace for both commands.
 
-```bash
-cd /workflow-data/jobs/job-001
-my-application --input /reference-data/input.dat
+### 3. Compute
+
+```sh
+cd /workflow-data/jobs/attempt-001 || exit
+my-application --input /reference-data/input.dat --output results
 rc=$?
 printf '%s\n' "$rc" > .exitcode
 cd /
-sudo systemctl stop bucketfs.service
 ```
 
-Replace `my-application` with your own program. Ensure all writers have
-finished, file descriptors are closed, and no process holds the mount busy.
-A graceful stop (SIGTERM) requests a commit; it is not an abort.
-A service restart first stops the old instance and then starts fresh.
+The application creates the marker. Finish all writes, close files, and leave
+the mount before committing.
 
-Inspect the upload results in `/var/log/bucketfs.log` and verify the expected
-S3 objects. A stopped service is not by itself evidence of successful
-publication. Foreground operation is also supported:
+### 4. Commit
 
-```bash
-sudo bucketfs start -f /etc/bucketfs/bucketfs.conf -foreground
+```sh
+bucketfs commit
 ```
 
-Send SIGTERM to the running process for graceful shutdown. Do not run a
-foreground instance and the systemd service against the same cache.
-Credentials remain necessary for lazy reads and commit uploads.
+The daemon quiesces the writable mounts, stops FUSE, unmounts all buckets,
+and uploads eligible regular files. The command waits for the actual result
+and the daemon ends the runtime. SIGTERM and SIGINT request teardown without
+uploading.
 
-## The completion file: lastuploadfile
+## Configuration reference
 
-The completion file is an application-level commit barrier. The desired
-guarantee is: upload every required regular output first, then upload
-`lastuploadfile` only when the previous uploads succeeded. Its content
-belongs to the application; for example, `.exitcode` may describe a failed
-application even if all uploads succeed. BucketFS does not create or interpret
-it. If it is absent or disabled, no such completion signal is published.
+| Field | Default or requirement | Purpose |
+| --- | --- | --- |
+| `[section]` | Required | Unique section name. |
+| `bucket` | Section name | Bucket name and mount identity at `/<bucket>`. |
+| `endpoint` | Required | S3-compatible API endpoint. Use HTTPS. |
+| `region` | Required | Provider's signing region. |
+| `aws_access_key_id` | Required | Access key ID. Use credentials scoped to the workload. |
+| `aws_secret_access_key` | Required | Secret access key. |
+| `s3PathStyleAccess` | `true` | Use the bucket in the URL path. Set `false` for virtual-host addressing. |
+| `cachepath` | `/tmp/bucketfs` | Private scratch base. Each bucket uses `<cachepath>/.<bucket>`. |
+| `workdir` | Unset | Writable subdirectory under `/<bucket>`. |
+| `download_retries` | `5` | Transfer attempts for downloads and uploads. |
+| `lastuploadfile` | `.exitcode` | Application-created marker path relative to the workdir. An empty value disables the barrier. |
 
-S3 does not provide atomic multi-object transactions through this protocol.
-A failed commit can leave some objects uploaded. Use a fresh workdir prefix
-for each attempt, or coordinate remote marker invalidation and input state
-with your workflow orchestrator. Never accept a marker from an earlier
-attempt as proof of the current attempt's completion.
+## Completion and limits
 
-**Current release limitation (0.2.1):** the existing implementation orders
-the marker last but does not yet suppress it on every earlier upload failure;
-it can also proceed after unsuccessful unmount. Until these are corrected,
-do not treat marker presence alone as a reliable success guarantee. Verify
-upload results and required objects. These are implementation gaps, not
-features of the intended architecture.
+The daemon uploads `lastuploadfile` only after quiescence and all prior
+required uploads for that workdir succeed. Startup excludes an old remote
+marker from prefetch. Use a fresh attempt prefix or have the orchestrator
+isolate the current marker from earlier attempts. A successful marker signals
+logical completion for that workdir. Individual objects can become visible
+before the marker, and failed commits can leave partial results in S3.
 
-## Persistence and limitations
+BucketFS leaves existing remote keys in place after local deletion or rename.
+Commit persists eligible file contents. Symlinks, empty directories, POSIX
+metadata, and hard-link relationships stay local. Multiply linked regular
+files are skipped. A failed teardown can leave a stale mount or retired
+scratch. Release any remaining users before removing retired scratch.
 
-- Local modifications are lost on an unsuccessful or interrupted run when
-  the cache is recreated. This is intentional.
-- The current commit uploads eligible regular files in the workdir, not only
-  changed files. Surviving local files overwrite the corresponding S3 keys.
-- No remote deletes: deleting or renaming a prefetched local file does not
-  remove its old remote key. POSIX metadata, empty directories, symlinks and
-  hard-link relationships are not persisted; the current implementation also
-  skips multiply linked regular files.
-- One writer per writable S3 prefix; one running instance per mount/cache.
-  BucketFS does not provide distributed locking, conflict resolution, shared
-  multi-writer semantics or a consistent remote snapshot.
-- Native local POSIX behavior is provided by the writable bind mount; do not
-  assume the FUSE namespace implements every POSIX operation or permission
-  model. Validate application access and transfer limits before production use.
+## Build and test
 
-BucketFS is not a replacement for NFS or a general-purpose distributed
-filesystem. Its purpose is to provide a disposable local execution environment
-over persistent object storage.
+On Debian or Ubuntu, install `build-essential`, `pkg-config`, `libfuse3-dev`,
+`libcurl4-openssl-dev`, and `libssl-dev`, then run `make build`.
+The Debian packages in `build/` include the executable, documentation, and
+the sample configuration. To install the package for your architecture,
+run `sudo apt install "./build/bucketfs_$(dpkg --print-architecture).deb"`.
+The administrator creates the active config.
 
-## Source and license
+`make test` exercises the lifecycle with simulated mounts and loopback S3
+endpoints. Real FUSE and bind behavior, provider interoperability, and
+throughput require separate validation.
 
-See [Architecture](ARCHITECTURE.md) for the design. Build and packaging
-instructions live in the root Makefile and `deb-package/`. BucketFS is
-distributed under the [Apache License 2.0](LICENSE).
+See [Architecture](ARCHITECTURE.md) and the [Apache 2.0 license](LICENSE).

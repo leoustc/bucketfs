@@ -1,3 +1,4 @@
+# Use a private mode-0600 bucketfs.conf for your credentials.
 # One INI section per S3 bucket. Replace all credential placeholders.
 [reference]
 bucket = reference-data
@@ -16,7 +17,9 @@ endpoint = https://s3.amazonaws.com
 region = us-east-1
 aws_access_key_id = REPLACE_WITH_ACCESS_KEY_ID
 aws_secret_access_key = REPLACE_WITH_SECRET_ACCESS_KEY
+# Use a distinct prefix for each attempt, or coordinate remote state externally.
 workdir = /workflow-data/jobs/job-001
+# The application creates this marker after finishing its work.
 lastuploadfile = .exitcode
 # s3PathStyleAccess = true
 # cachepath = /tmp/bucketfs

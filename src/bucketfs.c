@@ -1,10 +1,18 @@
 #define FUSE_USE_VERSION 35
 #define _GNU_SOURCE
-#define DEFAULT_SECTION "default"
-#define DEFAULT_CONFIG_PATH "bucketfs.conf"
-#define DEFAULT_LOG_PATH "/var/log/bucketfs.log"
+#define DEFAULT_CONFIG_PATH "/etc/bucketfs/config"
 
 #include <fuse3/fuse.h>
+#include <fuse3/fuse_lowlevel.h>
+#include <linux/openat2.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <curl/curl.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
@@ -55,8 +63,7 @@ typedef struct {
 
 typedef struct {
     char root[PATH_MAX];
-    char index[PATH_MAX];
-    char pid[PATH_MAX];
+    char staging[PATH_MAX];
 } paths_t;
 
 typedef struct {
@@ -83,13 +90,14 @@ typedef struct {
 typedef struct {
     int fd;
     char path[PATH_MAX];
-    bool write_logged;
 } file_handle;
 
 static config_t G_cfg;
 static paths_t  G_path;
-static volatile sig_atomic_t G_shutdown = 0;
-static volatile sig_atomic_t G_abort_transfers = 0;
+static int G_signal_fd = -1;
+static bool G_terminated;
+static atomic_bool G_stop_workers;
+static __thread bool G_in_fuse;
 static const char *G_progname = NULL;
 static __thread bucket_ctx *G_active_ctx = NULL;
 
@@ -193,34 +201,28 @@ static void log_warn(const char *fmt, ...) {
     va_end(ap);
 }
 
-static int daemonize_to_log(const char *log_path) {
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid > 0) _exit(0);
-    if (setsid() < 0) return -1;
-    int fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return -1;
-    int devnull = open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
-        dup2(devnull, STDIN_FILENO);
-        if (devnull > STDERR_FILENO) close(devnull);
+static bool termination_requested(void) {
+    struct signalfd_siginfo info;
+    ssize_t n = -1;
+    if (G_signal_fd >= 0 && !G_terminated) {
+        do {
+            n = read(G_signal_fd, &info, sizeof(info));
+        } while (n < 0 && errno == EINTR);
     }
-    dup2(fd, STDOUT_FILENO);
-    dup2(fd, STDERR_FILENO);
-    if (fd > STDERR_FILENO) close(fd);
-    return 0;
+    if (n == sizeof(info)) {
+        G_terminated = true;
+    }
+    return G_terminated;
 }
 
-static void on_signal(int sig) {
-    (void)sig;
-    G_shutdown = 1;
-    G_abort_transfers = 1;
+static bool transfer_cancelled(void) {
+    return G_in_fuse ? atomic_load(&G_stop_workers) : termination_requested();
 }
 
 static int curl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
                          curl_off_t ultotal, curl_off_t ulnow) {
     (void)clientp; (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
-    return G_abort_transfers ? 1 : 0;
+    return transfer_cancelled() ? 1 : 0;
 }
 
 static const char *open_flags_str(int flags, char *buf, size_t cap) {
@@ -241,167 +243,65 @@ static const char *open_flags_str(int flags, char *buf, size_t cap) {
  * UTILITIES
  * ============================================================ */
 
-static void mkdir_p(const char *path) {
+static int make_directory(const char *path) {
+    if (mkdir(path, 0755) == 0) return 0;
+    if (errno != EEXIST) return -errno;
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+}
+
+static int mkdir_p(const char *path) {
     char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(path);
+    if (len >= sizeof(tmp)) return -ENAMETOOLONG;
+    memcpy(tmp, path, len + 1);
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
-            mkdir(tmp, 0755);
+            int rc = make_directory(tmp);
+            if (rc != 0) return rc;
             *p = '/';
         }
     }
-    mkdir(tmp, 0755);
+    return make_directory(tmp);
 }
 
-static int remove_tree(const char *path) {
-    DIR *d = opendir(path);
-    if (!d) return -errno;
-    struct dirent *e;
-    int rc = 0;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        char buf[PATH_MAX];
-        snprintf(buf, sizeof(buf), "%s/%s", path, e->d_name);
-        struct stat st;
-        if (lstat(buf, &st) != 0) { rc = -errno; break; }
-        if (S_ISDIR(st.st_mode)) {
-            int r = remove_tree(buf);
-            if (r != 0) { rc = r; break; }
-            if (rmdir(buf) != 0) { rc = -errno; break; }
-        } else {
-            if (unlink(buf) != 0) { rc = -errno; break; }
-        }
-    }
-    closedir(d);
-    return rc;
-}
-
-static bool is_mountpoint(const char *path) {
-    FILE *f = fopen("/proc/self/mountinfo", "r");
-    if (!f) return false;
-    char line[4096];
-    bool found = false;
-    while (fgets(line, sizeof(line), f)) {
-        char *p = line;
-        for (int field = 1; field <= 5; field++) {
-            char *start = p;
-            char *space = strchr(start, ' ');
-            if (!space) break;
-            *space = '\0';
-            p = space + 1;
-            if (field == 5) {
-                if (!strcmp(start, path)) found = true;
-                break;
-            }
-        }
-        if (found) break;
-    }
-    fclose(f);
-    return found;
-}
-
-static int unmount_path(const char *path, const char *label) {
-    if (!path || !path[0]) return 0;
-    if (umount2(path, 0) != 0) {
-        int err = errno;
-        if (err == EINVAL || err == ENOENT) return 0;
-        if (err == ENOTCONN) {
-            if (umount2(path, MNT_DETACH) == 0) {
-                log_info("umount %s %s (stale)", label, path);
-                return 0;
-            }
-            if (errno == EINVAL || errno == ENOENT) return 0;
-        }
-        log_warn("umount %s failed %s rc=%d", label, path, -errno);
-        return -errno;
-    }
-    log_info("umount %s %s", label, path);
-    return 0;
-}
-
-static void ensure_parent(const char *path) {
+static int ensure_parent(const char *path) {
     char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    char *p = strrchr(tmp, '/');
-    if (p) {
-        *p = 0;
-        mkdir_p(tmp);
-    }
+    size_t len = strlen(path);
+    if (len >= sizeof(tmp)) return -ENAMETOOLONG;
+    memcpy(tmp, path, len + 1);
+    char *parent = strrchr(tmp, '/');
+    if (!parent || parent == tmp) return 0;
+    *parent = 0;
+    return mkdir_p(tmp);
 }
 
-static void kill_fusermount_for_mount(const char *mount) {
-    if (!mount || !mount[0]) return;
-    DIR *d = opendir("/proc");
-    if (!d) return;
-    struct dirent *e;
-    pid_t self = getpid();
-    while ((e = readdir(d))) {
-        if (!isdigit((unsigned char)e->d_name[0])) continue;
-        pid_t pid = (pid_t)atoi(e->d_name);
-        if (pid <= 0 || pid == self) continue;
-        char cmdline_path[PATH_MAX];
-        snprintf(cmdline_path, sizeof(cmdline_path), "/proc/%d/cmdline", (int)pid);
-        int fd = open(cmdline_path, O_RDONLY);
-        if (fd < 0) continue;
-        char buf[4096];
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (n <= 0) continue;
-        buf[n] = '\0';
-        bool is_fuse = false;
-        bool has_mount = false;
-        for (char *p = buf; p < buf + n; ) {
-            size_t len = strlen(p);
-            if (len == 0) break;
-            if (!is_fuse) {
-                if (strstr(p, "fusermount3") || strstr(p, "fusermount")) {
-                    is_fuse = true;
-                }
-            }
-            if (!strcmp(p, mount)) {
-                has_mount = true;
-            }
-            p += len + 1;
-        }
-        if (is_fuse && has_mount) {
-            log_info("shutdown kill fusermount pid=%d mount=%s", (int)pid, mount);
-            kill(pid, SIGTERM);
-            usleep(200000);
-            if (kill(pid, 0) == 0) {
-                kill(pid, SIGKILL);
-            }
-        }
-    }
-    closedir(d);
+static int append_path(const char *root, const char *path, char *out, size_t cap) {
+    if (!path) path = "";
+    const char *separator = *path && *path != '/' ? "/" : "";
+    int n = snprintf(out, cap, "%s%s%s", root, separator, path);
+    return n >= 0 && (size_t)n < cap ? 0 : -ENAMETOOLONG;
 }
 
-static void local_path(const char *fuse, char *out) {
-    if (!fuse || !fuse[0]) {
-        snprintf(out, PATH_MAX, "%s", paths()->root);
-        return;
-    }
-    if (fuse[0] == '/') snprintf(out, PATH_MAX, "%s%s", paths()->root, fuse);
-    else snprintf(out, PATH_MAX, "%s/%s", paths()->root, fuse);
+static int local_path(const char *fuse, char *out) {
+    return append_path(paths()->root, fuse, out, PATH_MAX);
 }
 
-static void s3_path_from_fuse(const char *fuse, char *out, size_t cap) {
-    if (!fuse || !fuse[0]) {
-        snprintf(out, cap, "%s", cfg()->mount);
-        return;
-    }
-    if (fuse[0] == '/') snprintf(out, cap, "%s%s", cfg()->mount, fuse);
-    else snprintf(out, cap, "%s/%s", cfg()->mount, fuse);
+static int s3_path_from_fuse(const char *fuse, char *out, size_t cap) {
+    return append_path(cfg()->mount, fuse, out, cap);
 }
 
-static void s3_dir_from_fuse(const char *fuse, char *out, size_t cap) {
-    s3_path_from_fuse(fuse, out, cap);
+static int s3_dir_from_fuse(const char *fuse, char *out, size_t cap) {
+    int rc = s3_path_from_fuse(fuse, out, cap);
+    if (rc != 0) return rc;
     size_t n = strlen(out);
-    if (n == 0 || out[n - 1] == '/') return;
-    if (n + 1 < cap) {
-        out[n] = '/';
-        out[n + 1] = '\0';
-    }
+    if (out[n - 1] == '/') return 0;
+    if (n + 1 >= cap) return -ENAMETOOLONG;
+    out[n] = '/';
+    out[n + 1] = '\0';
+    return 0;
 }
 
 static void fuse_path_from_s3(const char *abs, char *out, size_t cap) {
@@ -423,10 +323,9 @@ static void fuse_path_from_s3(const char *abs, char *out, size_t cap) {
     snprintf(out, cap, "%s", abs);
 }
 
-/* Forward declarations for S3 stubs */
+/* S3 transfer and metadata operations. */
 static int s3_download(const char *fuse_path, const char *local);
 static int s3_upload(const char *fuse_path, const char *local);
-static int s3_delete(const char *fuse_path);
 static int s3_list_prefix(const char *fuse_path,
                           int (*cb)(const char *, void *),
                           void *arg);
@@ -435,96 +334,24 @@ static bool s3_prefix_exists(const char *s3_prefix);
 static int prefetch_one(const char *path, void *arg);
 
 static bool is_in_workdir(const char *path) {
-    if (!cfg()->workdir[0] || strcmp(cfg()->workdir, "/") == 0) return false;
-    if (!path || path[0] != '/') return false;
-    char s3_path[PATH_MAX];
-    s3_path_from_fuse(path, s3_path, sizeof(s3_path));
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", cfg()->workdir);
-    size_t len = strlen(tmp);
-    while (len > 1 && tmp[len - 1] == '/') {
-        tmp[--len] = '\0';
-    }
-    size_t n = strlen(tmp);
-    if (strncmp(s3_path, tmp, n) != 0) return false;
-    return s3_path[n] == '\0' || s3_path[n] == '/';
+    if (!*cfg()->workdir || !path) return false;
+    const char *workdir = cfg()->workdir + strlen(cfg()->mount);
+    size_t len = strlen(workdir);
+    return !strncmp(path, workdir, len) && (path[len] == '\0' || path[len] == '/');
 }
 
-static int deny_write_outside(const char *op, const char *path) {
-    if (is_in_workdir(path)) return 0;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_warn("deny %s outside workdir %s", op, abs_path);
-    return -EROFS;
-}
-
-static void normalize_abs_path(const char *in, char *out, size_t cap) {
-    char tmp[PATH_MAX];
-    char *parts[PATH_MAX / 2];
-    size_t count = 0;
-    if (!in || !in[0] || cap == 0) {
-        if (cap > 0) out[0] = '\0';
-        return;
+/* Reject ambiguous local projections of remote keys and config paths. */
+static bool valid_relative_path(const char *path, bool directory_marker) {
+    if (!path || !*path || *path == '/') return false;
+    while (*path) {
+        const char *slash = strchr(path, '/');
+        size_t len = slash ? (size_t)(slash - path) : strlen(path);
+        if (!len || len > 255 || (len == 1 && path[0] == '.') ||
+            (len == 2 && path[0] == '.' && path[1] == '.')) return false;
+        if (!slash) return true;
+        path = slash + 1;
     }
-    snprintf(tmp, sizeof(tmp), "%s", in);
-    char *p = tmp;
-    while (*p == '/') p++;
-    while (*p) {
-        char *start = p;
-        while (*p && *p != '/') p++;
-        if (*p) *p++ = '\0';
-        if (!strcmp(start, ".") || start[0] == '\0') continue;
-        if (!strcmp(start, "..")) {
-            if (count > 0) count--;
-            continue;
-        }
-        if (count < (sizeof(parts) / sizeof(parts[0]))) {
-            parts[count++] = start;
-        }
-    }
-    size_t len = 0;
-    if (len < cap) out[len++] = '/';
-    for (size_t i = 0; i < count && len < cap; i++) {
-        size_t n = strlen(parts[i]);
-        if (i > 0 && len + 1 < cap) out[len++] = '/';
-        if (len + n >= cap) n = cap - len - 1;
-        memcpy(out + len, parts[i], n);
-        len += n;
-    }
-    if (len >= cap) len = cap - 1;
-    out[len] = '\0';
-}
-
-static bool symlink_target_fuse(const char *from, const char *to, char *out, size_t cap) {
-    if (!from || !from[0] || cap == 0) return false;
-    if (from[0] == '/') {
-        size_t mlen = strlen(cfg()->mount);
-        if (cfg()->mount[0] && strncmp(from, cfg()->mount, mlen) == 0 &&
-            (from[mlen] == '\0' || from[mlen] == '/')) {
-            const char *rest = from + mlen;
-            if (rest[0] == '\0') rest = "/";
-            normalize_abs_path(rest, out, cap);
-            return true;
-        }
-        return false;
-    }
-    char base[PATH_MAX];
-    snprintf(base, sizeof(base), "%s", to ? to : "/");
-    char *slash = strrchr(base, '/');
-    if (slash) {
-        if (slash == base) {
-            slash[1] = '\0';
-        } else {
-            *slash = '\0';
-        }
-    } else {
-        snprintf(base, sizeof(base), "/");
-    }
-    char joined[PATH_MAX];
-    if (!strcmp(base, "/")) snprintf(joined, sizeof(joined), "/%s", from);
-    else snprintf(joined, sizeof(joined), "%s/%s", base, from);
-    normalize_abs_path(joined, out, cap);
-    return true;
+    return directory_marker;
 }
 
 static int ensure_cached_any(const char *fuse_path) {
@@ -533,7 +360,7 @@ static int ensure_cached_any(const char *fuse_path) {
     char s3_path[PATH_MAX];
     bool local_is_dir = false;
     bool local_is_reg = false;
-    local_path(fuse_path, local);
+    if (local_path(fuse_path, local) != 0) return -ENAMETOOLONG;
     if (lstat(local, &st) == 0) {
         local_is_dir = S_ISDIR(st.st_mode);
         local_is_reg = S_ISREG(st.st_mode);
@@ -541,18 +368,17 @@ static int ensure_cached_any(const char *fuse_path) {
         if (!local_is_reg && !local_is_dir) return 0;
         /* dirs or zero-size regular files: check S3 */
     }
-    s3_path_from_fuse(fuse_path, s3_path, sizeof(s3_path));
+    if (s3_path_from_fuse(fuse_path, s3_path, sizeof(s3_path)) != 0) return -ENAMETOOLONG;
     long long size = 0;
     int stat_rc = s3_object_stat(s3_path, &size);
     if (stat_rc == 0) {
         if (local_is_dir) return -EISDIR;
-        ensure_parent(local);
-        char abs_path[PATH_MAX];
-        s3_path_from_fuse(fuse_path, abs_path, sizeof(abs_path));
-        log_info("fetch %s", abs_path);
+        int rc = ensure_parent(local);
+        if (rc != 0) return rc;
+        log_info("fetch %s", s3_path);
         struct timeval t0, t1;
         gettimeofday(&t0, NULL);
-        int rc = s3_download(s3_path, local);
+        rc = s3_download(s3_path, local);
         gettimeofday(&t1, NULL);
         long long sz = (lstat(local, &st) == 0) ? (long long)st.st_size : -1;
         long long dt_ms = (long long)(t1.tv_sec - t0.tv_sec) * 1000LL +
@@ -563,15 +389,15 @@ static int ensure_cached_any(const char *fuse_path) {
             mb_s = ((double)sz / (1024.0 * 1024.0)) / ((double)dt_ms / 1000.0);
         }
         log_info("fetch done %s size=%lld time_ms=%lld speed_mbps=%.2f",
-                 abs_path, sz, dt_ms, mb_s);
+                 s3_path, sz, dt_ms, mb_s);
         if (rc != 0) {
-            log_warn("fetch failed %s rc=%d", abs_path, rc);
+            log_warn("fetch failed %s rc=%d", s3_path, rc);
         }
         return rc;
     }
     if (stat_rc == -ENOENT) {
         char s3_dir[PATH_MAX];
-        s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir));
+        if (s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir)) != 0) return -ENAMETOOLONG;
         if (!s3_prefix_exists(s3_dir)) {
             if (fuse_path && !strcmp(fuse_path, "/")) return 0;
             return -ENOENT;
@@ -579,8 +405,7 @@ static int ensure_cached_any(const char *fuse_path) {
         if (lstat(local, &st) == 0 && !S_ISDIR(st.st_mode)) {
             (void)remove(local);
         }
-        mkdir_p(local);
-        return 0;
+        return mkdir_p(local);
     }
     return stat_rc;
 }
@@ -589,134 +414,6 @@ static int ensure_cached(const char *fuse_path) {
     if (is_in_workdir(fuse_path)) return 0;
     return ensure_cached_any(fuse_path);
 }
-
-static int sync_dir_full(const char *fuse_path) {
-    if (!fuse_path) return -EINVAL;
-    char s3_dir[PATH_MAX];
-    s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir));
-    if (!s3_prefix_exists(s3_dir)) return -ENOENT;
-    char local_dir[PATH_MAX];
-    local_path(fuse_path, local_dir);
-    mkdir_p(local_dir);
-    log_info("sync dir %s", s3_dir);
-    int rc = s3_list_prefix(s3_dir, prefetch_one, NULL);
-    if (rc != 0) log_warn("sync dir failed %s rc=%d", s3_dir, rc);
-    if (rc == 0) dir_cache_add(current_ctx(), s3_dir);
-    return rc;
-}
-
-/* ============================================================
- * PATH SETUP
- * ============================================================ */
-
-static void make_paths(void) {
-    const char *base = cfg()->cachepath[0] ? cfg()->cachepath : "/";
-
-    if (strcmp(base, "/") == 0) {
-        snprintf(paths()->root, PATH_MAX, "/.%s", cfg()->bucket);
-    } else {
-        char tmp[PATH_MAX];
-        snprintf(tmp, sizeof(tmp), "%s", base);
-        size_t n = strlen(tmp);
-        if (n > 1 && tmp[n - 1] == '/') tmp[n - 1] = 0;
-        snprintf(paths()->root, PATH_MAX, "%s/.%s", tmp, cfg()->bucket);
-    }
-
-    snprintf(paths()->index,   PATH_MAX, "%s.index",   paths()->root);
-    snprintf(paths()->pid,     PATH_MAX, "%s.pid",     paths()->root);
-}
-
-static int bind_mount_workdir(void) {
-    if (!cfg()->workdir[0]) return 0;
-    if (!strcmp(cfg()->workdir, cfg()->mount)) {
-        log_warn("bind mount skipped (workdir is mount root)");
-        return 0;
-    }
-    char fuse_workdir[PATH_MAX];
-    fuse_path_from_s3(cfg()->workdir, fuse_workdir, sizeof(fuse_workdir));
-    if (!strcmp(fuse_workdir, "/")) {
-        log_warn("bind mount skipped (workdir is mount root)");
-        return 0;
-    }
-    if (is_mountpoint(cfg()->workdir)) return 0;
-    log_info("bind mount attempt workdir=%s", cfg()->workdir);
-    char local_workdir[PATH_MAX];
-    local_path(fuse_workdir, local_workdir);
-    mkdir_p(local_workdir);
-    mkdir_p(cfg()->workdir);
-    {
-        struct stat st;
-        if (lstat(local_workdir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            log_warn("bind source not dir %s rc=%d", local_workdir, -errno);
-        }
-        if (lstat(cfg()->workdir, &st) != 0) {
-            log_warn("bind target missing %s rc=%d", cfg()->workdir, -errno);
-        }
-    }
-    if (mount(local_workdir, cfg()->workdir, NULL, MS_BIND, NULL) != 0) {
-        int mrc = -errno;
-        log_warn("bind mount failed %s -> %s rc=%d err=%s",
-                 local_workdir, cfg()->workdir, mrc, strerror(errno));
-        return -errno;
-    }
-    {
-        unsigned long remount_flags = MS_BIND | MS_REMOUNT | MS_NOATIME | MS_NODIRATIME;
-#ifdef MS_LAZYTIME
-        remount_flags |= MS_LAZYTIME;
-#endif
-        if (mount(NULL, cfg()->workdir, NULL, remount_flags, NULL) != 0) {
-            int remount_err = -errno;
-#ifdef MS_LAZYTIME
-            unsigned long fallback_flags = remount_flags & ~((unsigned long)MS_LAZYTIME);
-            if (mount(NULL, cfg()->workdir, NULL, fallback_flags, NULL) != 0) {
-                log_warn("bind remount opts failed %s rc=%d", cfg()->workdir, -errno);
-            } else {
-                log_warn("bind remount dropped lazytime rc=%d", remount_err);
-            }
-#else
-            log_warn("bind remount opts failed %s rc=%d", cfg()->workdir, remount_err);
-#endif
-        }
-    }
-    log_info("bind mounted workdir %s -> %s", local_workdir, cfg()->workdir);
-    return 0;
-}
-
-static int unmount_workdir_bind(void) {
-    if (!cfg()->workdir[0]) return 0;
-    if (!strcmp(cfg()->workdir, cfg()->mount)) return 0;
-    if (!strcmp(cfg()->workdir, "/")) return 0;
-    return unmount_path(cfg()->workdir, "workdir");
-}
-
-static int stop_fuse_mounts(const char *op, bool killfs) {
-    const char *label = op ? op : "stop";
-    int wd_rc = unmount_workdir_bind();
-    int um_rc = unmount_path(cfg()->mount, "fuse");
-    if (um_rc != 0 || killfs) {
-        FILE *pf = fopen(paths()->pid, "r");
-        int pid = 0;
-        if (pf) {
-            if (fscanf(pf, "%d", &pid) != 1) {
-                log_warn("%s read pid failed %s", label, paths()->pid);
-            }
-            fclose(pf);
-        }
-        if (pid > 0) {
-            kill(pid, SIGTERM);
-            usleep(200000);
-            if (um_rc != 0) {
-                um_rc = unmount_path(cfg()->mount, "fuse");
-            }
-        }
-    }
-    if (wd_rc != 0 || um_rc != 0) {
-        log_warn("%s unmount failed", label);
-        return -1;
-    }
-    return 0;
-}
-
 
 /* ============================================================
  * CONFIG PARSER (INI)
@@ -816,15 +513,23 @@ static int load_config_all(const char *file, config_list *out) {
     config_entry *cur = NULL;
 
     while (fgets(line, sizeof(line), f)) {
+        if (!strchr(line, '\n') && !feof(f)) {
+            int next = fgetc(f);
+            if (next != EOF && next != '\n') {
+                fclose(f);
+                log_warn("configuration line is too long");
+                return -EINVAL;
+            }
+        }
         char *p = trim_space(line);
         if (!p[0] || p[0] == '#' || p[0] == ';') continue;
 
         if (p[0] == '[') {
             char *end = strchr(p, ']');
-            if (!end) continue;
+            if (!end) { fclose(f); return -EINVAL; }
             *end = '\0';
             char *name = trim_space(p + 1);
-            if (!name[0]) continue;
+            if (!name[0] || strlen(name) >= sizeof(cur->name)) { fclose(f); return -EINVAL; }
             if (config_list_add(out, name) != 0) {
                 fclose(f);
                 return -ENOMEM;
@@ -866,31 +571,19 @@ static int load_config_all(const char *file, config_list *out) {
             else cur->cfg.s3_path_style = true;
         }
     }
+    int read_error = ferror(f);
     fclose(f);
-
-    size_t out_i = 0;
+    if (read_error) return -EIO;
     for (size_t i = 0; i < out->len; i++) {
         config_entry *entry = &out->items[i];
         config_finalize_entry(entry);
         if (!config_is_complete(&entry->cfg)) {
             log_warn("config section %s missing required fields", entry->name[0] ? entry->name : "(unknown)");
-            continue;
+            return -EINVAL;
         }
-        if (out_i != i) out->items[out_i] = *entry;
-        out_i++;
     }
-    out->len = out_i;
 
     return out->len > 0 ? 0 : -1;
-}
-
-static const config_entry *config_list_find(const config_list *list, const char *name) {
-    if (!list || !name || !name[0]) return NULL;
-    for (size_t i = 0; i < list->len; i++) {
-        const config_entry *entry = &list->items[i];
-        if (!strcmp(entry->name, name) || !strcmp(entry->cfg.bucket, name)) return entry;
-    }
-    return NULL;
 }
 
 /* ============================================================
@@ -916,7 +609,13 @@ static size_t curl_write_mem(void *ptr, size_t size, size_t nmemb, void *userdat
 
 static size_t curl_write_file(void *ptr, size_t size, size_t nmemb, void *userdata) {
     FILE *f = (FILE*)userdata;
-    return fwrite(ptr, size, nmemb, f);
+    return fwrite(ptr, 1, size * nmemb, f);
+}
+
+static size_t curl_discard(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
 }
 
 static void hex_encode(const unsigned char *in, size_t n, char *out_hex, size_t out_cap) {
@@ -939,19 +638,14 @@ static void hmac_sha256(const unsigned char *key, size_t keylen,
                         const unsigned char *msg, size_t msglen,
                         unsigned char out[SHA256_DIGEST_LENGTH]) {
     unsigned int outlen = 0;
-    unsigned char *res = HMAC(EVP_sha256(), key, (int)keylen, msg, msglen, NULL, &outlen);
-    if (!res || outlen != SHA256_DIGEST_LENGTH) return;
-    memcpy(out, res, SHA256_DIGEST_LENGTH);
+    if (!HMAC(EVP_sha256(), key, (int)keylen, msg, msglen, out, &outlen) ||
+        outlen != SHA256_DIGEST_LENGTH) memset(out, 0, SHA256_DIGEST_LENGTH);
 }
 
-static void iso8601_basic(time_t t, char amz_date[17], char date_yyyymmdd[9]) {
+static bool iso8601_basic(time_t t, char amz_date[17], char date_yyyymmdd[9]) {
     struct tm g;
-    gmtime_r(&t, &g);
-    snprintf(amz_date, 17, "%04d%02d%02dT%02d%02d%02dZ",
-             g.tm_year + 1900, g.tm_mon + 1, g.tm_mday,
-             g.tm_hour, g.tm_min, g.tm_sec);
-    snprintf(date_yyyymmdd, 9, "%04d%02d%02d",
-             g.tm_year + 1900, g.tm_mon + 1, g.tm_mday);
+    return gmtime_r(&t, &g) && strftime(amz_date, 17, "%Y%m%dT%H%M%SZ", &g) == 16 &&
+           strftime(date_yyyymmdd, 9, "%Y%m%d", &g) == 8;
 }
 
 static void parse_host_from_endpoint(const char *endpoint, const char *bucket,
@@ -1032,7 +726,7 @@ static char *aws_sigv4_authorization(const char *method,
     unsigned char kDate[SHA256_DIGEST_LENGTH], kRegion[SHA256_DIGEST_LENGTH],
                   kService[SHA256_DIGEST_LENGTH], kSigning[SHA256_DIGEST_LENGTH];
 
-    char kSecret[256];
+    char kSecret[sizeof(cfg()->aws_secret_access_key) + sizeof("AWS4") - 1];
     snprintf(kSecret, sizeof(kSecret), "AWS4%s", secret_key);
 
     hmac_sha256((unsigned char*)kSecret, strlen(kSecret),
@@ -1064,6 +758,7 @@ static int s3_key_from_path(const char *s3_path, char *out, size_t cap) {
     size_t blen = strlen(cfg()->bucket);
     if (strncmp(s3_path + 1, cfg()->bucket, blen) != 0) return -EINVAL;
     const char *p = s3_path + 1 + blen;
+    if (*p && *p != '/') return -EINVAL;
     if (*p == '/') p++;
     snprintf(out, cap, "%s", p);
     return 0;
@@ -1147,7 +842,10 @@ static int s3_signed_request(const char *method,
 
     time_t now = time(NULL);
     char amz_date[17], ymd[9];
-    iso8601_basic(now, amz_date, ymd);
+    if (!iso8601_basic(now, amz_date, ymd)) {
+        curl_easy_cleanup(curl);
+        return -EIO;
+    }
 
     char canon_uri[PATH_MAX];
     s3_canonical_uri(key, canon_uri, sizeof(canon_uri));
@@ -1184,7 +882,10 @@ static int s3_signed_request(const char *method,
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_xferinfo);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -1201,6 +902,8 @@ static int s3_signed_request(const char *method,
     } else if (out_mem) {
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_mem);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, out_mem);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_discard);
     }
 
     FILE *up = NULL;
@@ -1246,12 +949,13 @@ static int s3_signed_request(const char *method,
     free(auth);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK) return G_abort_transfers ? -EINTR : -EIO;
-    if (code >= 300) return -EIO;
+    if (res != CURLE_OK) return transfer_cancelled() ? -EINTR : -EIO;
+    if (code < 200 || code >= 300) return -EIO;
     return 0;
 }
 
 static bool xml_find_tag(const char *xml, const char *tag, char *out, size_t cap, const char **next) {
+    if (!xml) return false;
     char open[64], close[64];
     snprintf(open, sizeof(open), "<%s>", tag);
     snprintf(close, sizeof(close), "</%s>", tag);
@@ -1286,11 +990,12 @@ static bool s3_prefix_exists(const char *s3_prefix) {
     char key_prefix[PATH_MAX];
     if (s3_key_from_path(s3_prefix, key_prefix, sizeof(key_prefix)) != 0) return false;
 
-    char enc_prefix[PATH_MAX * 3];
+    char enc_prefix[PATH_MAX * 3 + 1];
     url_encode(key_prefix, enc_prefix, sizeof(enc_prefix));
 
     char query[4096];
-    snprintf(query, sizeof(query), "?list-type=2&max-keys=1&prefix=%s", enc_prefix);
+    int len = snprintf(query, sizeof(query), "?list-type=2&max-keys=1&prefix=%s", enc_prefix);
+    if (len < 0 || (size_t)len >= sizeof(query)) return false;
 
     mem_buf resp = {0};
     long code = 0;
@@ -1309,79 +1014,50 @@ static bool s3_prefix_exists(const char *s3_prefix) {
  * S3 (REAL)
  * ============================================================ */
 
-static int s3_download(const char *fuse_path, const char *local) {
+static int s3_download(const char *s3_path, const char *local) {
     char key[PATH_MAX];
-    if (s3_key_from_path(fuse_path, key, sizeof(key)) != 0) return -EINVAL;
-
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", local);
-    int retries = (cfg()->download_retries > 0) ? cfg()->download_retries : 5;
-    for (int attempt = 1; attempt <= retries; attempt++) {
-        struct stat st;
-        bool resume = false;
-        long long offset = 0;
-        if (lstat(tmp, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-            resume = true;
-            offset = (long long)st.st_size;
+    if (s3_key_from_path(s3_path, key, sizeof(key)) != 0) return -EINVAL;
+    for (int attempt = 0; attempt < cfg()->download_retries; attempt++) {
+        if (transfer_cancelled()) return -EINTR;
+        char tmp[PATH_MAX];
+        int len = snprintf(tmp, sizeof(tmp), "%s/download-XXXXXX", paths()->staging);
+        if (len < 0 || (size_t)len >= sizeof(tmp)) return -ENAMETOOLONG;
+        int fd = mkostemp(tmp, O_CLOEXEC);
+        if (fd < 0) return -errno;
+        FILE *file = fdopen(fd, "wb");
+        if (!file) {
+            int error = errno;
+            close(fd);
+            unlink(tmp);
+            return -error;
         }
-        FILE *fp = fopen(tmp, resume ? "ab" : "wb");
-        if (!fp) return -errno;
-
-        char range[64];
-        const char *range_arg = NULL;
-        if (resume) {
-            snprintf(range, sizeof(range), "%lld-", offset);
-            range_arg = range;
-        }
-
         long code = 0;
-        int rc = s3_signed_request("GET", key, NULL, fp, NULL, NULL, range_arg, NULL, &code);
-        fclose(fp);
-        if (rc == -EINTR) return -EINTR;
-        if (rc == 0) {
-            if (rename(tmp, local) != 0) {
-                return -errno;
-            }
-            return 0;
+        int rc = s3_signed_request("GET", key, NULL, file, NULL, NULL, NULL, NULL, &code);
+        if (fclose(file) != 0) rc = -EIO;
+        if (rc == 0 && code == 200) {
+            if (rename(tmp, local) == 0) return 0;
+            rc = -errno;
+            unlink(tmp);
+            return rc;
         }
-        if (code == 404) {
-            remove(tmp);
-            return -ENOENT;
-        }
-        if (resume && (code == 200 || code == 416)) {
-            remove(tmp);
-        }
-        if (attempt < retries) {
-            usleep(100000 * attempt);
-        }
+        unlink(tmp);
+        if (rc == -EINTR) return rc;
+        if (code == 404) return -ENOENT;
     }
-    return -ENOENT;
+    return -EIO;
 }
 
 static int s3_upload(const char *fuse_path, const char *local) {
     char key[PATH_MAX];
     if (s3_key_from_path(fuse_path, key, sizeof(key)) != 0) return -EINVAL;
     int retries = (cfg()->download_retries > 0) ? cfg()->download_retries : 5;
-    for (int attempt = 1; attempt <= retries; attempt++) {
+    for (int attempt = 0; attempt < retries; attempt++) {
+        if (transfer_cancelled()) return -EINTR;
         long code = 0;
         int rc = s3_signed_request("PUT", key, NULL, NULL, local, NULL, NULL, NULL, &code);
         if (rc == -EINTR) return -EINTR;
         if (rc == 0) return 0;
-        if (attempt < retries) usleep(100000 * attempt);
-    }
-    return -EIO;
-}
-
-static int s3_delete(const char *fuse_path) {
-    char key[PATH_MAX];
-    if (s3_key_from_path(fuse_path, key, sizeof(key)) != 0) return -EINVAL;
-    int retries = (cfg()->download_retries > 0) ? cfg()->download_retries : 5;
-    for (int attempt = 1; attempt <= retries; attempt++) {
-        long code = 0;
-        int rc = s3_signed_request("DELETE", key, NULL, NULL, NULL, NULL, NULL, NULL, &code);
-        if (rc == -EINTR) return -EINTR;
-        if (rc == 0) return 0;
-        if (attempt < retries) usleep(100000 * attempt);
+        if (attempt + 1 < retries) usleep(100000);
     }
     return -EIO;
 }
@@ -1393,43 +1069,26 @@ static int s3_list_prefix_impl(const char *fuse_path,
     char key_prefix[PATH_MAX];
     if (s3_key_from_path(fuse_path, key_prefix, sizeof(key_prefix)) != 0) return -EINVAL;
 
-    char enc_prefix[PATH_MAX * 3];
+    char enc_prefix[PATH_MAX * 3 + 1];
     url_encode(key_prefix, enc_prefix, sizeof(enc_prefix));
 
     char cont_token[1024] = {0};
     bool truncated = false;
 
     do {
+        char enc_token[sizeof(cont_token) * 3 + 1];
+        char enc_delim[32];
+        url_encode(cont_token, enc_token, sizeof(enc_token));
+        url_encode(delimiter ? delimiter : "", enc_delim, sizeof(enc_delim));
         char query[4096];
-        if (cont_token[0]) {
-            char enc_token[2048];
-            url_encode(cont_token, enc_token, sizeof(enc_token));
-            if (delimiter && delimiter[0]) {
-                char enc_delim[32];
-                url_encode(delimiter, enc_delim, sizeof(enc_delim));
-                snprintf(query, sizeof(query),
-                         "?continuation-token=%s&delimiter=%s&list-type=2&prefix=%s",
-                         enc_token, enc_delim, enc_prefix);
-            } else {
-                snprintf(query, sizeof(query),
-                         "?continuation-token=%s&list-type=2&prefix=%s",
-                         enc_token, enc_prefix);
-            }
-        } else {
-            if (delimiter && delimiter[0]) {
-                char enc_delim[32];
-                url_encode(delimiter, enc_delim, sizeof(enc_delim));
-                snprintf(query, sizeof(query),
-                         "?delimiter=%s&list-type=2&prefix=%s",
-                         enc_delim, enc_prefix);
-            } else {
-                snprintf(query, sizeof(query), "?list-type=2&prefix=%s", enc_prefix);
-            }
-        }
+        int len = snprintf(query, sizeof(query), "?%s%s%s%s%s%slist-type=2&prefix=%s",
+                           *enc_token ? "continuation-token=" : "", enc_token, *enc_token ? "&" : "",
+                           *enc_delim ? "delimiter=" : "", enc_delim, *enc_delim ? "&" : "", enc_prefix);
+        if (len < 0 || (size_t)len >= sizeof(query)) return -ENAMETOOLONG;
 
         mem_buf resp = {0};
         long code = 0;
-    int rc = s3_signed_request("GET", NULL, query, NULL, NULL, &resp, NULL, NULL, &code);
+        int rc = s3_signed_request("GET", NULL, query, NULL, NULL, &resp, NULL, NULL, &code);
         if (rc != 0) {
             free(resp.data);
             return rc;
@@ -1438,8 +1097,15 @@ static int s3_list_prefix_impl(const char *fuse_path,
         const char *p = resp.data;
         char key[PATH_MAX];
         while (xml_find_tag(p, "Key", key, sizeof(key), &p)) {
+            if (!valid_relative_path(key, true) || strncmp(key, key_prefix, strlen(key_prefix))) {
+                free(resp.data);
+                return -EINVAL;
+            }
             char abs[PATH_MAX];
-            snprintf(abs, sizeof(abs), "/%s/%s", cfg()->bucket, key);
+            if (append_path(cfg()->mount, key, abs, sizeof(abs)) != 0) {
+                free(resp.data);
+                return -ENAMETOOLONG;
+            }
             if (cb) {
                 int cb_rc = cb(abs, arg);
                 if (cb_rc != 0) {
@@ -1451,8 +1117,16 @@ static int s3_list_prefix_impl(const char *fuse_path,
         if (delimiter && delimiter[0]) {
             const char *pp = resp.data;
             while (xml_find_tag(pp, "Prefix", key, sizeof(key), &pp)) {
+                if (!*key) continue;
+                if (!valid_relative_path(key, true) || strncmp(key, key_prefix, strlen(key_prefix))) {
+                    free(resp.data);
+                    return -EINVAL;
+                }
                 char abs[PATH_MAX];
-                snprintf(abs, sizeof(abs), "/%s/%s", cfg()->bucket, key);
+                if (append_path(cfg()->mount, key, abs, sizeof(abs)) != 0) {
+                    free(resp.data);
+                    return -ENAMETOOLONG;
+                }
                 if (cb) {
                     int cb_rc = cb(abs, arg);
                     if (cb_rc != 0) {
@@ -1463,19 +1137,22 @@ static int s3_list_prefix_impl(const char *fuse_path,
             }
         }
 
-        truncated = false;
         char val[32];
-        if (xml_find_tag(resp.data, "IsTruncated", val, sizeof(val), NULL)) {
-            truncated = (strcmp(val, "true") == 0 || strcmp(val, "True") == 0);
+        if (!resp.data || !strstr(resp.data, "</ListBucketResult>") ||
+            !xml_find_tag(resp.data, "IsTruncated", val, sizeof(val), NULL) ||
+            (strcmp(val, "true") != 0 && strcmp(val, "false") != 0)) {
+            free(resp.data);
+            return -EIO;
         }
-        cont_token[0] = '\0';
+        truncated = !strcmp(val, "true");
         if (truncated) {
-            char token[1024];
-            if (xml_find_tag(resp.data, "NextContinuationToken", token, sizeof(token), NULL)) {
-                snprintf(cont_token, sizeof(cont_token), "%s", token);
-            } else {
-                truncated = false;
+            char token[sizeof(cont_token)];
+            if (!xml_find_tag(resp.data, "NextContinuationToken", token, sizeof(token), NULL) ||
+                !token[0] || strlen(token) == sizeof(token) - 1 || !strcmp(cont_token, token)) {
+                free(resp.data);
+                return -EIO;
             }
+            memcpy(cont_token, token, strlen(token) + 1);
         }
 
         free(resp.data);
@@ -1508,14 +1185,12 @@ static int placeholder_one(const char *s3_abs, void *arg) {
     char fuse_path[PATH_MAX];
     fuse_path_from_s3(s3_abs, fuse_path, sizeof(fuse_path));
     char local[PATH_MAX];
-    local_path(fuse_path, local);
-    if (is_dir) {
-        mkdir_p(local);
-        return 0;
-    }
+    if (local_path(fuse_path, local) != 0) return -ENAMETOOLONG;
+    if (is_dir) return mkdir_p(local);
     struct stat st;
     if (lstat(local, &st) == 0) return 0;
-    ensure_parent(local);
+    int rc = ensure_parent(local);
+    if (rc != 0) return rc;
     int fd = open(local, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd >= 0) {
         close(fd);
@@ -1530,15 +1205,16 @@ static int populate_placeholders(const char *fuse_path) {
     if (is_in_workdir(fuse_path)) return 0;
     bucket_ctx *ctx = current_ctx();
     char s3_dir[PATH_MAX];
-    s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir));
+    if (s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir)) != 0) return -ENAMETOOLONG;
     if (dir_cache_has(ctx, s3_dir)) return 0;
     if (strcmp(fuse_path, "/") != 0 && !s3_prefix_exists(s3_dir)) {
         return -ENOENT;
     }
     char local_dir[PATH_MAX];
-    local_path(fuse_path, local_dir);
-    mkdir_p(local_dir);
-    int rc = s3_list_children(s3_dir, placeholder_one, NULL);
+    if (local_path(fuse_path, local_dir) != 0) return -ENAMETOOLONG;
+    int rc = mkdir_p(local_dir);
+    if (rc != 0) return rc;
+    rc = s3_list_children(s3_dir, placeholder_one, NULL);
     if (rc == 0) dir_cache_add(ctx, s3_dir);
     return rc;
 }
@@ -1548,24 +1224,21 @@ static int populate_placeholders(const char *fuse_path) {
  * ============================================================ */
 
 static int prefetch_one(const char *path, void *arg) {
-    (void)arg;
+    const char *marker = arg;
+    if (marker && !strcmp(path, marker)) return 0;
     size_t n = strlen(path);
     if (n > 0 && path[n - 1] == '/') {
         char fuse_dir[PATH_MAX];
         char local_dir[PATH_MAX];
         fuse_path_from_s3(path, fuse_dir, sizeof(fuse_dir));
-        local_path(fuse_dir, local_dir);
-        mkdir_p(local_dir);
-        return 0;
+        if (local_path(fuse_dir, local_dir) != 0) return -ENAMETOOLONG;
+        return mkdir_p(local_dir);
     }
     char fuse_path[PATH_MAX];
     fuse_path_from_s3(path, fuse_path, sizeof(fuse_path));
     int rc = ensure_cached_any(fuse_path);
-    if (rc != 0 && rc != -ENOENT) {
-        log_warn("prefetch failed %s rc=%d", path, rc);
-        return rc;
-    }
-    return 0;
+    if (rc != 0) log_warn("prefetch failed %s rc=%d", path, rc);
+    return rc;
 }
 
 static int prefetch_workdir(void) {
@@ -1575,10 +1248,16 @@ static int prefetch_workdir(void) {
     char fuse_path[PATH_MAX];
     char s3_dir[PATH_MAX];
     fuse_path_from_s3(cfg()->workdir, fuse_path, sizeof(fuse_path));
-    local_path(fuse_path, local_dir);
-    mkdir_p(local_dir);
-    s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir));
-    int rc = s3_list_prefix(s3_dir, prefetch_one, NULL);
+    if (local_path(fuse_path, local_dir) != 0 ||
+        s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir)) != 0) return -ENAMETOOLONG;
+    int rc = mkdir_p(local_dir);
+    if (rc != 0) return rc;
+    char marker[PATH_MAX] = "";
+    if (cfg()->lastuploadfile[0]) {
+        int len = snprintf(marker, sizeof(marker), "%s%s", s3_dir, cfg()->lastuploadfile);
+        if (len < 0 || (size_t)len >= sizeof(marker)) return -ENAMETOOLONG;
+    }
+    rc = s3_list_prefix(s3_dir, prefetch_one, marker);
     if (rc != 0) return rc;
     log_info("workdir prefetch finished");
     return 0;
@@ -1602,11 +1281,11 @@ static int fs_getattr(const char *path, struct stat *st,
         return 0;
     }
     char lp[PATH_MAX];
-    local_path(path, lp);
+    if (local_path(path, lp) != 0) return -ENAMETOOLONG;
     if (lstat(lp, st) == 0) {
         if (S_ISREG(st->st_mode) && st->st_size == 0 && !is_in_workdir(path)) {
             char s3_abs[PATH_MAX];
-            s3_path_from_fuse(path, s3_abs, sizeof(s3_abs));
+            if (s3_path_from_fuse(path, s3_abs, sizeof(s3_abs)) != 0) return -ENAMETOOLONG;
             long long size = 0;
             int stat_rc = s3_object_stat(s3_abs, &size);
             if (stat_rc == 0) st->st_size = size;
@@ -1617,7 +1296,7 @@ static int fs_getattr(const char *path, struct stat *st,
     if (is_in_workdir(path)) return -ENOENT;
 
     char s3_abs[PATH_MAX];
-    s3_path_from_fuse(path, s3_abs, sizeof(s3_abs));
+    if (s3_path_from_fuse(path, s3_abs, sizeof(s3_abs)) != 0) return -ENAMETOOLONG;
     long long size = 0;
     int stat_rc = s3_object_stat(s3_abs, &size);
     if (stat_rc == 0) {
@@ -1630,14 +1309,7 @@ static int fs_getattr(const char *path, struct stat *st,
     if (stat_rc != -ENOENT) return stat_rc;
 
     char s3_prefix[PATH_MAX];
-    s3_path_from_fuse(path, s3_prefix, sizeof(s3_prefix));
-    size_t n = strlen(s3_prefix);
-    if (n == 0 || s3_prefix[n - 1] != '/') {
-        if (n + 1 < sizeof(s3_prefix)) {
-            s3_prefix[n] = '/';
-            s3_prefix[n + 1] = '\0';
-        }
-    }
+    if (s3_dir_from_fuse(path, s3_prefix, sizeof(s3_prefix)) != 0) return -ENAMETOOLONG;
 
     if (s3_prefix_exists(s3_prefix)) {
         memset(st, 0, sizeof(*st));
@@ -1696,8 +1368,7 @@ static int fs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     }
 
     char local_dir[PATH_MAX];
-    if (!strcmp(path, "/")) snprintf(local_dir, sizeof(local_dir), "%s", paths()->root);
-    else local_path(path, local_dir);
+    if (local_path(path, local_dir) != 0) return -ENAMETOOLONG;
     DIR *d = opendir(local_dir);
     if (d) {
         struct dirent *e;
@@ -1720,66 +1391,30 @@ static int fs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
 
 static int fs_open(const char *path, struct fuse_file_info *fi) {
     char lp[PATH_MAX];
-    if (!is_in_workdir(path)) {
-        int acc = fi->flags & O_ACCMODE;
-        if (acc != O_RDONLY || (fi->flags & (O_CREAT | O_TRUNC | O_APPEND))) {
-            char flags_buf[64];
-            char abs_path[PATH_MAX];
-            s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-            log_warn("deny open outside workdir %s flags=%s",
-                     abs_path,
-                     open_flags_str(fi->flags, flags_buf, sizeof(flags_buf)));
-            return -EROFS;
-        }
+    if ((fi->flags & O_ACCMODE) != O_RDONLY || (fi->flags & (O_CREAT | O_TRUNC | O_APPEND))) {
+        return -EROFS;
     }
-    if (!(fi->flags & O_CREAT)) {
-        int rc = ensure_cached(path);
-        if (rc != 0) return rc;
-    }
+    int rc = ensure_cached(path);
+    if (rc != 0) return rc;
+    if (local_path(path, lp) != 0) return -ENAMETOOLONG;
 
     if (path && strcmp(path, "/") != 0 && path[strlen(path) - 1] != '/') {
         char flags_buf[64];
         char abs_path[PATH_MAX];
         struct stat st;
         long long sz = -1;
-        s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-        local_path(path, lp);
+        if (s3_path_from_fuse(path, abs_path, sizeof(abs_path)) != 0) return -ENAMETOOLONG;
         if (lstat(lp, &st) == 0 && S_ISREG(st.st_mode)) sz = (long long)st.st_size;
         log_info("open %s flags=%s size=%lld", abs_path,
                  open_flags_str(fi->flags, flags_buf, sizeof(flags_buf)), sz);
     }
-    local_path(path, lp);
 
-    int fd = open(lp, fi->flags, 0644);
+    int fd = open(lp, fi->flags | O_CLOEXEC);
     if (fd < 0) return -errno;
     file_handle *h = (file_handle*)malloc(sizeof(*h));
     if (!h) { close(fd); return -ENOMEM; }
     h->fd = fd;
     snprintf(h->path, sizeof(h->path), "%s", path ? path : "");
-    h->write_logged = false;
-    fi->fh = (uint64_t)h;
-    return 0;
-}
-
-static int fs_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
-    int deny_rc = deny_write_outside("create", path);
-    if (deny_rc != 0) return deny_rc;
-    char flags_buf[64];
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("create %s flags=%s", abs_path,
-             open_flags_str(fi->flags, flags_buf, sizeof(flags_buf)));
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    ensure_parent(lp);
-
-    int fd = open(lp, fi->flags | O_CREAT, mode);
-    if (fd < 0) return -errno;
-    file_handle *h = (file_handle*)malloc(sizeof(*h));
-    if (!h) { close(fd); return -ENOMEM; }
-    h->fd = fd;
-    snprintf(h->path, sizeof(h->path), "%s", path ? path : "");
-    h->write_logged = false;
     fi->fh = (uint64_t)h;
     return 0;
 }
@@ -1787,75 +1422,33 @@ static int fs_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
 static int fs_read(const char *p, char *b, size_t s, off_t o,
                    struct fuse_file_info *fi) {
     file_handle *h = (file_handle*)fi->fh;
-    const char *cache_path = (h && h->path[0]) ? h->path : p;
+    if (!h) return -EBADF;
+    const char *cache_path = h->path[0] ? h->path : p;
     int cache_rc = ensure_cached(cache_path);
     if (cache_rc != 0) {
         if (cache_rc != -ENOENT) return cache_rc;
-        if (!h) return cache_rc;
         struct stat st;
         if (fstat(h->fd, &st) != 0 || !S_ISREG(st.st_mode)) return cache_rc;
     }
-    if (h && h->path[0] && !is_in_workdir(h->path)) {
+    if (h->path[0] && !is_in_workdir(h->path)) {
         struct stat st;
         if (fstat(h->fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
             char lp[PATH_MAX];
-            local_path(h->path, lp);
-            int newfd = open(lp, fi->flags, 0644);
+            if (local_path(h->path, lp) != 0) return -ENAMETOOLONG;
+            int newfd = open(lp, fi->flags | O_CLOEXEC);
             if (newfd >= 0) {
                 close(h->fd);
                 h->fd = newfd;
             }
         }
     }
-    if (h && h->path[0]) {
+    if (h->path[0]) {
         char abs_path[PATH_MAX];
-        s3_path_from_fuse(h->path, abs_path, sizeof(abs_path));
+        if (s3_path_from_fuse(h->path, abs_path, sizeof(abs_path)) != 0) return -ENAMETOOLONG;
         log_info("read %s", abs_path);
     }
     ssize_t r = pread(h->fd, b, s, o);
     return r < 0 ? -errno : r;
-}
-
-static int fs_write(const char *path, const char *b, size_t s, off_t o,
-                    struct fuse_file_info *fi) {
-    file_handle *h = (file_handle*)fi->fh;
-    int deny_rc = deny_write_outside("write", path);
-    if (deny_rc != 0) return deny_rc;
-    size_t total = 0;
-    while (total < s) {
-        ssize_t w = pwrite(h->fd, b + total, s - total, o + (off_t)total);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
-        }
-        if (w == 0) break;
-        total += (size_t)w;
-    }
-    if (total > 0 && h && h->path[0] && is_in_workdir(h->path)) {
-        struct stat st;
-        if (fstat(h->fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1) {
-            if (!h->write_logged) {
-                char abs_path[PATH_MAX];
-                s3_path_from_fuse(h->path, abs_path, sizeof(abs_path));
-                log_info("write %s", abs_path);
-                h->write_logged = true;
-            }
-        }
-    }
-    return (int)total;
-}
-
-static int fs_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
-    (void)fi;
-    int deny_rc = deny_write_outside("truncate", path);
-    if (deny_rc != 0) return deny_rc;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("truncate %s size=%ld", abs_path, (long)size);
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    if (truncate(lp, size) != 0) return -errno;
-    return 0;
 }
 
 static int fs_release(const char *p, struct fuse_file_info *fi) {
@@ -1868,165 +1461,19 @@ static int fs_release(const char *p, struct fuse_file_info *fi) {
     return 0;
 }
 
-static int fs_mkdir(const char *path, mode_t mode) {
-    int deny_rc = deny_write_outside("mkdir", path);
-    if (deny_rc != 0) return deny_rc;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("mkdir %s", abs_path);
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    ensure_parent(lp);
-    if (mkdir(lp, mode) != 0) return -errno;
-    return 0;
-}
-
-static int fs_unlink(const char *path) {
-    int deny_rc = deny_write_outside("unlink", path);
-    if (deny_rc != 0) return deny_rc;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("unlink %s", abs_path);
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    if (unlink(lp) != 0) return -errno;
-    return 0;
-}
-
-static int fs_rmdir(const char *path) {
-    int deny_rc = deny_write_outside("rmdir", path);
-    if (deny_rc != 0) return deny_rc;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("rmdir %s", abs_path);
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    if (rmdir(lp) != 0) return -errno;
-    return 0;
-}
-
-static int fs_rename(const char *from, const char *to, unsigned int flags) {
-    if (flags != 0) return -EINVAL;
-    if (!is_in_workdir(from) || !is_in_workdir(to)) {
-        char abs_from[PATH_MAX];
-        char abs_to[PATH_MAX];
-        s3_path_from_fuse(from, abs_from, sizeof(abs_from));
-        s3_path_from_fuse(to, abs_to, sizeof(abs_to));
-        log_warn("deny rename outside workdir %s -> %s", abs_from, abs_to);
-        return -EROFS;
-    }
-    char abs_from[PATH_MAX];
-    char abs_to[PATH_MAX];
-    s3_path_from_fuse(from, abs_from, sizeof(abs_from));
-    s3_path_from_fuse(to, abs_to, sizeof(abs_to));
-    log_info("rename %s -> %s", abs_from, abs_to);
-    char lfrom[PATH_MAX];
-    char lto[PATH_MAX];
-    local_path(from, lfrom);
-    local_path(to, lto);
-    ensure_parent(lto);
-    if (rename(lfrom, lto) != 0) return -errno;
-    return 0;
-}
-
-static int fs_link(const char *from, const char *to) {
-    int deny_rc = deny_write_outside("link", to);
-    if (deny_rc != 0) return deny_rc;
-    char abs_from[PATH_MAX];
-    char abs_to[PATH_MAX];
-    s3_path_from_fuse(from, abs_from, sizeof(abs_from));
-    s3_path_from_fuse(to, abs_to, sizeof(abs_to));
-    log_info("link %s -> %s", abs_from, abs_to);
-    if (ensure_cached(from) != 0) return -ENOENT;
-    char lfrom[PATH_MAX];
-    char lto[PATH_MAX];
-    local_path(from, lfrom);
-    local_path(to, lto);
-    ensure_parent(lto);
-    if (link(lfrom, lto) != 0) return -errno;
-    return 0;
-}
-
-static int fs_symlink(const char *from, const char *to) {
-    /* Symlink targets don't need to exist; prefetch only when target is in mount. */
-    int deny_rc = deny_write_outside("symlink", to);
-    if (deny_rc != 0) return deny_rc;
-    {
-        char abs_to[PATH_MAX];
-        s3_path_from_fuse(to, abs_to, sizeof(abs_to));
-        log_info("symlink %s target=%s", abs_to, from ? from : "");
-    }
-    if (from && from[0]) {
-        char target_fuse[PATH_MAX];
-        if (symlink_target_fuse(from, to, target_fuse, sizeof(target_fuse)) &&
-            !is_in_workdir(target_fuse)) {
-            char s3_dir[PATH_MAX];
-            s3_dir_from_fuse(target_fuse, s3_dir, sizeof(s3_dir));
-            int rc = s3_prefix_exists(s3_dir) ? sync_dir_full(target_fuse)
-                                              : ensure_cached(target_fuse);
-            if (rc != 0 && rc != -ENOENT) return rc;
-        }
-    }
-    char lto[PATH_MAX];
-    local_path(to, lto);
-    ensure_parent(lto);
-    if (symlink(from, lto) != 0) return -errno;
-    return 0;
-}
-
 static int fs_readlink(const char *path, char *buf, size_t size) {
     char lp[PATH_MAX];
-    local_path(path, lp);
+    if (local_path(path, lp) != 0) return -ENAMETOOLONG;
     ssize_t n = readlink(lp, buf, size - 1);
     if (n < 0) return -errno;
     buf[n] = '\0';
     return 0;
 }
 
-static int fs_chmod(const char *path, mode_t mode, struct fuse_file_info *fi) {
-    (void)fi;
-    int deny_rc = deny_write_outside("chmod", path);
-    if (deny_rc != 0) return deny_rc;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("chmod %s mode=%o", abs_path, (unsigned int)mode);
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    if (chmod(lp, mode) != 0) return -errno;
-    return 0;
-}
-
-static int fs_chown(const char *path, uid_t uid, gid_t gid, struct fuse_file_info *fi) {
-    (void)fi;
-    int deny_rc = deny_write_outside("chown", path);
-    if (deny_rc != 0) return deny_rc;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("chown %s uid=%u gid=%u", abs_path, (unsigned int)uid, (unsigned int)gid);
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    if (lchown(lp, uid, gid) != 0) return -errno;
-    return 0;
-}
-
-static int fs_utimens(const char *path, const struct timespec ts[2],
-                      struct fuse_file_info *fi) {
-    (void)fi;
-    int deny_rc = deny_write_outside("utimens", path);
-    if (deny_rc != 0) return deny_rc;
-    char abs_path[PATH_MAX];
-    s3_path_from_fuse(path, abs_path, sizeof(abs_path));
-    log_info("utimens %s", abs_path);
-    char lp[PATH_MAX];
-    local_path(path, lp);
-    if (utimensat(AT_FDCWD, lp, ts, AT_SYMLINK_NOFOLLOW) != 0) return -errno;
-    return 0;
-}
-
 static int fs_access(const char *path, int mask) {
-    if ((mask & W_OK) && !is_in_workdir(path)) return -EROFS;
+    if (mask & W_OK) return -EROFS;
     char lp[PATH_MAX];
-    local_path(path, lp);
+    if (local_path(path, lp) != 0) return -ENAMETOOLONG;
     if (access(lp, mask) != 0) return -errno;
     return 0;
 }
@@ -2041,639 +1488,895 @@ static struct fuse_operations ops = {
     .getattr = fs_getattr,
     .readdir = fs_readdir,
     .open    = fs_open,
-    .create  = fs_create,
     .read    = fs_read,
-    .write   = fs_write,
-    .truncate = fs_truncate,
     .release = fs_release,
-    .mkdir   = fs_mkdir,
-    .unlink  = fs_unlink,
-    .rmdir   = fs_rmdir,
-    .rename  = fs_rename,
-    .link    = fs_link,
-    .symlink = fs_symlink,
     .readlink = fs_readlink,
-    .chmod   = fs_chmod,
-    .chown   = fs_chown,
-    .utimens = fs_utimens,
     .access  = fs_access,
     .statfs  = fs_statfs,
 };
 
-static int commit_sync_dir(const char *local_dir, const char *fuse_dir,
-                           int *total, int *uploaded, int *failed, int *skipped,
-                           const char *lastupload_s3,
-                           bool *lastupload_present) {
-    DIR *d = opendir(local_dir);
-    if (!d) {
-        if (errno == ENOENT) return 0;
-        log_warn("commit opendir failed %s rc=%d", local_dir, -errno);
-        return -errno;
+/* Runtime ownership is held on the underlying mount and scratch directories. */
+typedef struct {
+    bucket_ctx ctx;
+    int mount_fd;
+    int cache_fd;
+    struct fuse *fuse;
+    unsigned long fuse_id;
+    unsigned long bind_id;
+    bool fuse_mounted;
+    bool bind_mounted;
+    pthread_t thread;
+    bool thread_started;
+    int stop_fd;
+    int failed_fd;
+    int ready_fd;
+} bucket_runtime;
+
+static int open_scratch(int parent, const char *path, unsigned long flags) {
+    struct open_how how = {
+        .flags = flags | O_CLOEXEC,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV,
+    };
+    return (int)syscall(SYS_openat2, parent, path, &how, sizeof(how));
+}
+
+static int clear_scratch(int fd) {
+    /* A separate open description keeps the locked directory's offset intact. */
+    int scan = open_scratch(fd, ".", O_RDONLY | O_DIRECTORY);
+    if (scan < 0) return -1;
+    DIR *dir = fdopendir(scan);
+    if (!dir) {
+        close(scan);
+        return -1;
     }
-    struct dirent *e;
     int rc = 0;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        char child_local[PATH_MAX];
-        char child_fuse[PATH_MAX];
-        if (!strcmp(fuse_dir, "/")) {
-            snprintf(child_fuse, sizeof(child_fuse), "/%s", e->d_name);
-        } else {
-            snprintf(child_fuse, sizeof(child_fuse), "%s/%s", fuse_dir, e->d_name);
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) rc = -1;
+            break;
         }
-        snprintf(child_local, sizeof(child_local), "%s/%s", local_dir, e->d_name);
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         struct stat st;
-        if (lstat(child_local, &st) != 0) {
-            if (skipped) (*skipped)++;
-            continue;
+        if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            rc = -1;
+            break;
         }
         if (S_ISDIR(st.st_mode)) {
-            int sub_rc = commit_sync_dir(child_local, child_fuse, total,
-                                         uploaded, failed, skipped,
-                                         lastupload_s3, lastupload_present);
-            if (sub_rc != 0) rc = sub_rc;
-            continue;
-        }
-        if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
-            if (skipped) (*skipped)++;
-            continue;
-        }
-        char s3_path[PATH_MAX];
-        s3_path_from_fuse(child_fuse, s3_path, sizeof(s3_path));
-        bool is_last = false;
-        if (lastupload_s3 && lastupload_s3[0] &&
-            strcmp(s3_path, lastupload_s3) == 0) {
-            is_last = true;
-            if (lastupload_present) *lastupload_present = true;
-        }
-        (*total)++;
-        if (is_last) continue;
-        log_info("commit upload %s", s3_path);
-        int up_rc = s3_upload(s3_path, child_local);
-        if (up_rc == 0) {
-            (*uploaded)++;
-        } else {
-            (*failed)++;
-            log_warn("commit upload failed %s rc=%d", s3_path, up_rc);
-            rc = up_rc;
+            int child = open_scratch(fd, entry->d_name, O_RDONLY | O_DIRECTORY);
+            if (child < 0) {
+                rc = -1;
+                break;
+            }
+            rc = clear_scratch(child);
+            close(child);
+            if (rc != 0 || unlinkat(fd, entry->d_name, AT_REMOVEDIR) != 0) {
+                rc = -1;
+                break;
+            }
+        } else if (unlinkat(fd, entry->d_name, 0) != 0) {
+            rc = -1;
+            break;
         }
     }
-    closedir(d);
+    closedir(dir);
     return rc;
 }
 
-/* ============================================================
- * COMMIT
- * ============================================================ */
-
-static int cmd_commit(bool killfs, bool unmount_first) {
-    log_info("commit start");
-    if (!cfg()->workdir[0]) {
-        log_info("commit skipped (no workdir)");
-        return 0;
-    }
-    char lock_path[PATH_MAX];
-    snprintf(lock_path, sizeof(lock_path), "%s.commit.lock", paths()->root);
-    int lock_fd = open(lock_path, O_CREAT | O_RDWR, 0644);
-    if (lock_fd < 0) {
-        log_warn("commit lock open failed %s rc=%d", lock_path, -errno);
-        return 1;
-    }
-    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
-        if (errno == EWOULDBLOCK || errno == EAGAIN) {
-            log_warn("commit already in progress");
-        } else {
-            log_warn("commit lock failed %s rc=%d", lock_path, -errno);
-        }
-        close(lock_fd);
-        return 1;
-    }
-
-    if (unmount_first) {
-        if (stop_fuse_mounts("commit", killfs) != 0) {
-            close(lock_fd);
-            return 1;
-        }
-    }
-
-    int total = 0;
-    int uploaded = 0;
-    int failed = 0;
-    int skipped = 0;
-    int deleted = 0;
-    const char *workdir_s3 = cfg()->workdir[0] ? cfg()->workdir : cfg()->mount;
-    char fuse_dir[PATH_MAX];
-    fuse_path_from_s3(workdir_s3, fuse_dir, sizeof(fuse_dir));
-    if (!fuse_dir[0]) snprintf(fuse_dir, sizeof(fuse_dir), "/");
-    char last_s3[PATH_MAX] = "";
-    char last_local[PATH_MAX] = "";
-    bool last_enabled = false;
-    bool last_present = false;
-    if (cfg()->lastuploadfile[0]) {
-        char rel[PATH_MAX];
-        snprintf(rel, sizeof(rel), "%s", cfg()->lastuploadfile);
-        while (rel[0] == '/') {
-            memmove(rel, rel + 1, strlen(rel));
-        }
-        if (rel[0]) {
-            size_t n = strlen(workdir_s3);
-            if (n > 0 && workdir_s3[n - 1] == '/') {
-                snprintf(last_s3, sizeof(last_s3), "%s%s", workdir_s3, rel);
+/* Inspect mount ownership without looking up paths inside a FUSE mount. */
+static int mount_info(const char *path, unsigned long *id, bool descendants) {
+    FILE *file = fopen("/proc/self/mountinfo", "re");
+    if (!file) return -1;
+    char *line = NULL;
+    size_t cap = 0;
+    int count = 0;
+    size_t path_len = strlen(path);
+    while (getline(&line, &cap, file) >= 0) {
+        char *state;
+        char *field = strtok_r(line, " ", &state);
+        if (!field) continue;
+        unsigned long mount_id = strtoul(field, NULL, 10);
+        for (int i = 0; i < 4 && field; i++) field = strtok_r(NULL, " ", &state);
+        if (!field) continue;
+        char *out = field;
+        for (const char *in = field; *in; in++) {
+            if (*in == '\\' && in[1] >= '0' && in[1] <= '7' &&
+                in[2] >= '0' && in[2] <= '7' && in[3] >= '0' && in[3] <= '7') {
+                *out++ = (char)((in[1] - '0') * 64 + (in[2] - '0') * 8 + in[3] - '0');
+                in += 3;
             } else {
-                snprintf(last_s3, sizeof(last_s3), "%s/%s", workdir_s3, rel);
-            }
-            char last_fuse[PATH_MAX];
-            fuse_path_from_s3(last_s3, last_fuse, sizeof(last_fuse));
-            local_path(last_fuse, last_local);
-            last_enabled = true;
-        }
-    }
-    char local_dir[PATH_MAX];
-    local_path(fuse_dir, local_dir);
-    int rc = commit_sync_dir(local_dir, fuse_dir, &total, &uploaded, &failed,
-                             &skipped, last_s3, &last_present);
-    if (!last_enabled) {
-        log_info("commit skip last upload (not configured)");
-    } else if (!last_present) {
-        log_info("commit skip last upload missing %s", last_s3);
-        skipped++;
-    } else {
-        struct stat st;
-        if (lstat(last_local, &st) != 0) {
-            if (errno == ENOENT) {
-                log_info("commit skip last upload missing %s", last_s3);
-                skipped++;
-            } else {
-                failed++;
-                log_warn("commit last upload stat failed %s rc=%d", last_local, -errno);
-                rc = -errno;
-            }
-        } else if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
-            log_info("commit skip last upload non-regular %s", last_s3);
-            skipped++;
-        } else {
-            log_info("commit send last upload %s", last_s3);
-            int up_rc = s3_upload(last_s3, last_local);
-            if (up_rc == 0) {
-                uploaded++;
-            } else {
-                failed++;
-                log_warn("commit upload failed %s rc=%d", last_s3, up_rc);
-                rc = up_rc;
+                *out++ = *in;
             }
         }
+        *out = '\0';
+        if (!strcmp(field, path) ||
+            (descendants && !strncmp(field, path, path_len) && field[path_len] == '/')) {
+            if (id) *id = mount_id;
+            count++;
+        }
     }
-
-    log_info("commit done total=%d uploaded=%d deleted=%d failed=%d skipped=%d",
-             total, uploaded, deleted, failed, skipped);
-
-    close(lock_fd);
-    return (failed > 0 || rc != 0) ? 1 : 0;
+    if (ferror(file)) count = -1;
+    free(line);
+    fclose(file);
+    return count;
 }
 
-/* ============================================================
- * MAIN
- * ============================================================ */
-
-static void print_usage(const char *prog) {
-    fprintf(stderr,
-            "Usage:\n"
-            "  %s start [-f <config>] [-foreground|-g]\n"
-            "  %s commit [-f <config>] [--kill]\n",
-            prog, prog);
-    fprintf(stderr, "Version: %s\n", VERSION_STR);
+static bool path_within(const char *path, const char *root) {
+    size_t len = strlen(root);
+    return !strncmp(path, root, len) && (path[len] == '\0' || path[len] == '/');
 }
 
-static int validate_workdir(void) {
-    if (!cfg()->workdir[0]) return 0;
-    if (!strcmp(cfg()->workdir, "/")) {
-        log_warn("workdir ignored '/' (must include /%s)", cfg()->bucket);
-        cfg()->workdir[0] = '\0';
-        return 0;
-    }
-    char expected[PATH_MAX];
-    snprintf(expected, sizeof(expected), "/%s", cfg()->bucket);
-    size_t n = strlen(expected);
-    if (strncmp(cfg()->workdir, expected, n) != 0 ||
-        (cfg()->workdir[n] != '\0' && cfg()->workdir[n] != '/')) {
-        log_warn("workdir ignored (outside /%s)", cfg()->bucket);
-        cfg()->workdir[0] = '\0';
-        return 0;
+static int validate_config(config_list *list) {
+    for (size_t i = 0; i < list->len; i++) {
+        config_entry *entry = &list->items[i];
+        config_t *c = &entry->cfg;
+        if (!valid_relative_path(c->bucket, false) ||
+            strspn(c->bucket, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_") != strlen(c->bucket)) {
+            log_warn("invalid bucket name in section %s", entry->name);
+            return -1;
+        }
+
+        size_t len = strlen(c->workdir);
+        while (len > 1 && c->workdir[len - 1] == '/') c->workdir[--len] = '\0';
+        if (*c->workdir && !path_within(c->workdir, c->mount)) {
+            log_warn("workdir ignored outside bucket in section %s", entry->name);
+            c->workdir[0] = '\0';
+        }
+        if (*c->workdir &&
+            (!strcmp(c->workdir, c->mount) ||
+             !valid_relative_path(c->workdir + strlen(c->mount) + 1, false))) {
+            log_warn("workdir must be a proper bucket subdirectory in section %s", entry->name);
+            return -1;
+        }
+        if (*c->lastuploadfile && !valid_relative_path(c->lastuploadfile, false)) {
+            log_warn("invalid lastuploadfile in section %s", entry->name);
+            return -1;
+        }
+
+        char absolute[PATH_MAX];
+        int n;
+        if (c->cachepath[0] == '/') {
+            n = snprintf(absolute, sizeof(absolute), "%s", c->cachepath);
+        } else {
+            char cwd[PATH_MAX];
+            if (!getcwd(cwd, sizeof(cwd))) return -1;
+            const char *relative = c->cachepath;
+            while (!strncmp(relative, "./", 2)) relative += 2;
+            n = snprintf(absolute, sizeof(absolute), "%s/%s", cwd,
+                         strcmp(relative, ".") ? relative : "");
+        }
+        if (n < 1 || (size_t)n >= sizeof(absolute)) return -1;
+        len = strlen(absolute);
+        while (len > 1 && absolute[len - 1] == '/') absolute[--len] = '\0';
+        if (len > 1 && !valid_relative_path(absolute + 1, false)) {
+            log_warn("cachepath must name a dedicated directory in section %s", entry->name);
+            return -1;
+        }
+        /* Keep the serialized config identity independent of the input spelling. */
+        memset(c->cachepath, 0, sizeof(c->cachepath));
+        memcpy(c->cachepath, absolute, len + 1);
+
+        for (size_t j = 0; j < i; j++) {
+            if (!strcmp(c->bucket, list->items[j].cfg.bucket) ||
+                !strcmp(entry->name, list->items[j].name)) {
+                log_warn("bucket names and section names must be unique");
+                return -1;
+            }
+        }
     }
     return 0;
 }
 
-static int prepare_runtime(bool clear_cache) {
-    int wd_rc = validate_workdir();
-    if (wd_rc != 0) return wd_rc;
-    make_paths();
-    if (clear_cache) {
-        (void)remove_tree(paths()->root);
+/* Walk the cache base without following symlink components. */
+static int open_cache_base(const char *path) {
+    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char copy[PATH_MAX];
+    memcpy(copy, path + 1, strlen(path));
+    char *state;
+    for (char *part = strtok_r(copy, "/", &state); part; part = strtok_r(NULL, "/", &state)) {
+        if (mkdirat(fd, part, 0700) != 0 && errno != EEXIST) {
+            close(fd);
+            return -1;
+        }
+        int next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(fd);
+        if (next < 0) return -1;
+        fd = next;
     }
-    mkdir_p(paths()->root);
-    FILE *idx = fopen(paths()->index, "a");
-    if (idx) fclose(idx);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+        log_warn("cache base must be owned by the invoking user and protected from other writers");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int lock_runtime_paths(bucket_runtime *rt) {
+    const config_t *c = &rt->ctx.cfg;
+    if (mount_info(c->mount, NULL, true) != 0) return -1;
+    if (mkdir(c->mount, 0755) != 0 && errno != EEXIST) return -1;
+    rt->mount_fd = open(c->mount, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rt->mount_fd < 0 || flock(rt->mount_fd, LOCK_EX | LOCK_NB) != 0 ||
+        mount_info(c->mount, NULL, true) != 0) return -1;
+
+    int scan = openat(rt->mount_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (scan < 0) return -1;
+    DIR *dir = fdopendir(scan);
+    if (!dir) {
+        close(scan);
+        return -1;
+    }
+    bool empty = true;
+    errno = 0;
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) {
+            empty = false;
+            break;
+        }
+    }
+    if (errno) empty = false;
+    closedir(dir);
+    if (!empty) {
+        log_warn("mountpoint must be empty: %s", c->mount);
+        return -1;
+    }
+
+    int base = open_cache_base(c->cachepath);
+    if (base < 0) return -1;
+    char name[sizeof(c->bucket) + 1];
+    snprintf(name, sizeof(name), ".%s", c->bucket);
+    if (mkdirat(base, name, 0700) == 0 || errno == EEXIST)
+        rt->cache_fd = open_scratch(base, name, O_RDONLY | O_DIRECTORY);
+    close(base);
+    if (rt->cache_fd < 0 || flock(rt->cache_fd, LOCK_EX | LOCK_NB) != 0 ||
+        mount_info(rt->ctx.path.root, NULL, true) != 0) return -1;
+    struct stat st;
+    if (fstat(rt->cache_fd, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 0022)) return -1;
+    return fchmod(rt->cache_fd, 0700);
+}
+
+static int initialize_buckets(bucket_runtime *rts, const config_list *list,
+                              int stop_fd, int failed_fd, int ready_fd) {
+    for (size_t i = 0; i < list->len; i++) {
+        bucket_runtime *rt = &rts[i];
+        rt->ctx.cfg = list->items[i].cfg;
+        rt->mount_fd = -1;
+        rt->cache_fd = -1;
+        rt->stop_fd = stop_fd;
+        rt->failed_fd = failed_fd;
+        rt->ready_fd = ready_fd;
+        dir_cache_init(&rt->ctx);
+    }
+    for (size_t i = 0; i < list->len; i++) {
+        bucket_runtime *rt = &rts[i];
+        const char *base = rt->ctx.cfg.cachepath;
+        int n = snprintf(rt->ctx.path.root, sizeof(rt->ctx.path.root), "%s%s.%s",
+                         base, strcmp(base, "/") ? "/" : "", rt->ctx.cfg.bucket);
+        if (n < 0 || (size_t)n + 32 >= sizeof(rt->ctx.path.root)) return -1;
+        for (size_t j = 0; j < list->len; j++) {
+            if (path_within(rt->ctx.cfg.cachepath, list->items[j].cfg.mount) ||
+                (j < i && (path_within(rt->ctx.cfg.cachepath, rts[j].ctx.path.root) ||
+                           path_within(rts[j].ctx.cfg.cachepath, rt->ctx.path.root)))) {
+                log_warn("cache paths must be outside mountpoints and other bucket scratch directories");
+                return -1;
+            }
+        }
+    }
+    /* Claim all paths before changing any disposable data. */
+    for (size_t i = 0; i < list->len; i++) {
+        if (termination_requested() || lock_runtime_paths(&rts[i]) != 0) {
+            log_warn("cannot exclusively own runtime paths for %s", rts[i].ctx.cfg.bucket);
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < list->len; i++) {
+        bucket_runtime *rt = &rts[i];
+        G_active_ctx = &rt->ctx;
+        if (termination_requested() || clear_scratch(rt->cache_fd) != 0) return -1;
+        int n = snprintf(paths()->staging, sizeof(paths()->staging), "%s%s.download-XXXXXX",
+                         cfg()->cachepath, strcmp(cfg()->cachepath, "/") ? "/" : "");
+        if (n < 0 || (size_t)n >= sizeof(paths()->staging) || !mkdtemp(paths()->staging)) {
+            paths()->staging[0] = '\0';
+            return -1;
+        }
+        if (prefetch_workdir() != 0) return -1;
+        if (cfg()->workdir[0]) {
+            char local[PATH_MAX];
+            if (local_path(cfg()->workdir + strlen(cfg()->mount), local) != 0) return -1;
+            struct stat st;
+            if (lstat(local, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+        }
+    }
+    G_active_ctx = NULL;
     return 0;
-}
-
-typedef struct {
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-    size_t mounted;
-    size_t total;
-} start_state;
-
-typedef struct {
-    bucket_ctx ctx;
-    pthread_t thread;
-    struct fuse *fuse;
-    bool start;
-    bool thread_started;
-    bool mount_done;
-    int mount_rc;
-    start_state *state;
-} bucket_runtime;
-
-static void start_state_init(start_state *state, size_t total) {
-    pthread_mutex_init(&state->lock, NULL);
-    pthread_cond_init(&state->cond, NULL);
-    state->mounted = 0;
-    state->total = total;
-}
-
-static void start_state_destroy(start_state *state) {
-    pthread_mutex_destroy(&state->lock);
-    pthread_cond_destroy(&state->cond);
-}
-
-static void start_state_notify(start_state *state) {
-    pthread_mutex_lock(&state->lock);
-    state->mounted++;
-    pthread_cond_signal(&state->cond);
-    pthread_mutex_unlock(&state->lock);
 }
 
 static void *fuse_thread_main(void *arg) {
-    bucket_runtime *rt = (bucket_runtime *)arg;
-    if (!rt) return NULL;
+    bucket_runtime *rt = arg;
     G_active_ctx = &rt->ctx;
-
-    const char *prog = G_progname ? G_progname : "bucketfs";
-    struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
-    fuse_opt_add_arg(&args, prog);
-    fuse_opt_add_arg(&args, "-o");
-    fuse_opt_add_arg(&args, "auto_unmount");
-    fuse_opt_add_arg(&args, "-o");
-    fuse_opt_add_arg(&args, "fsname=bucketfs");
-    fuse_opt_add_arg(&args, "-o");
-    fuse_opt_add_arg(&args, "subtype=bucketfs");
-
-    log_info("fuse new start");
-    struct fuse *fuse = fuse_new(&args, &ops, sizeof(ops), &rt->ctx);
-    if (!fuse) {
-        fuse_opt_free_args(&args);
-        rt->mount_rc = 1;
-        rt->mount_done = true;
-        start_state_notify(rt->state);
-        G_active_ctx = NULL;
-        return NULL;
+    G_in_fuse = true;
+    struct fuse_session *session = fuse_get_session(rt->fuse);
+    struct fuse_buf buf = {0};
+    struct pollfd fds[] = {
+        { .fd = fuse_session_fd(session), .events = POLLIN },
+        { .fd = rt->stop_fd, .events = POLLIN },
+    };
+    bool stopped = false;
+    bool initialized = false;
+    for (;;) {
+        if (atomic_load(&G_stop_workers)) {
+            stopped = true;
+            break;
+        }
+        int rc = poll(fds, 2, -1);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc > 0 && fds[1].revents) {
+            stopped = true;
+            break;
+        }
+        if (rc < 0 || !(fds[0].revents & POLLIN)) break;
+        rc = fuse_session_receive_buf(session, &buf);
+        if (rc == -EINTR || rc == -EAGAIN) continue;
+        if (rc <= 0) break;
+        fuse_session_process_buf(session, &buf);
+        /* The first request on a mounted FUSE device is the INIT exchange. */
+        if (!initialized) {
+            if (write(rt->ready_fd, "+", 1) != 1) break;
+            initialized = true;
+        }
     }
-    log_info("fuse new ok");
-    log_info("fuse mount start %s", cfg()->mount);
-    if (fuse_mount(fuse, cfg()->mount) != 0) {
-        fuse_destroy(fuse);
-        fuse_opt_free_args(&args);
-        rt->mount_rc = 1;
-        rt->mount_done = true;
-        start_state_notify(rt->state);
-        G_active_ctx = NULL;
-        return NULL;
+    free(buf.mem);
+    if (!stopped) {
+        log_warn("FUSE worker exited for %s", cfg()->bucket);
+        ssize_t n = write(rt->failed_fd, "!", 1);
+        if (n < 0 && errno != EAGAIN) log_warn("cannot notify main of worker exit");
     }
-    log_info("fuse mount ok %s", cfg()->mount);
-    rt->fuse = fuse;
-    rt->mount_rc = 0;
-    rt->mount_done = true;
-    start_state_notify(rt->state);
-
-    log_info("fuse loop start");
-    int rc = fuse_loop(fuse);
-    log_info("fuse loop exit rc=%d", rc);
-    if (is_mountpoint(cfg()->mount)) {
-        fuse_unmount(fuse);
-    }
-    fuse_destroy(fuse);
-    rt->fuse = NULL;
-    fuse_opt_free_args(&args);
-    G_active_ctx = NULL;
     return NULL;
 }
 
-static int prepare_and_prefetch(bucket_runtime *rt) {
+static int mount_bucket(bucket_runtime *rt, int ready_fd, int failed_fd) {
     G_active_ctx = &rt->ctx;
-    if (prepare_runtime(true) != 0) {
-        G_active_ctx = NULL;
-        return 1;
+    struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
+    if (fuse_opt_add_arg(&args, G_progname) == 0 &&
+        fuse_opt_add_arg(&args, "-oro,fsname=bucketfs,subtype=bucketfs") == 0)
+        rt->fuse = fuse_new(&args, &ops, sizeof(ops), &rt->ctx);
+    fuse_opt_free_args(&args);
+    if (!rt->fuse || fuse_mount(rt->fuse, cfg()->mount) != 0) return -1;
+    rt->fuse_mounted = true;
+    if (mount_info(cfg()->mount, &rt->fuse_id, false) != 1) return -1;
+    int fd = fuse_session_fd(fuse_get_session(rt->fuse));
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 ||
+        pthread_create(&rt->thread, NULL, fuse_thread_main, rt) != 0) return -1;
+    rt->thread_started = true;
+    struct pollfd fds[] = {
+        { .fd = ready_fd, .events = POLLIN },
+        { .fd = failed_fd, .events = POLLIN },
+        { .fd = G_signal_fd, .events = POLLIN },
+    };
+    int polled;
+    do {
+        polled = poll(fds, 3, -1);
+    } while (polled < 0 && errno == EINTR);
+    char ready;
+    if (polled <= 0 || fds[1].revents || fds[2].revents ||
+        !(fds[0].revents & POLLIN) || read(ready_fd, &ready, sizeof(ready)) != sizeof(ready))
+        return -1;
+    if (*cfg()->workdir) {
+        char local[PATH_MAX];
+        if (local_path(cfg()->workdir + strlen(cfg()->mount), local) != 0) return -1;
+        if (mount_info(cfg()->workdir, NULL, false) != 0 ||
+            mount(local, cfg()->workdir, NULL, MS_BIND, NULL) != 0) return -1;
+        rt->bind_mounted = true;
+        if (mount_info(cfg()->workdir, &rt->bind_id, false) != 1) return -1;
     }
-    if (cfg()->mount[0]) {
-        mkdir_p(cfg()->mount);
-    }
-    if (geteuid() != 0) {
-        if (access(cfg()->mount, W_OK) != 0) {
-            log_warn("%s is not writable (run with sudo or fix permissions)", cfg()->mount);
-            G_active_ctx = NULL;
-            return 1;
-        }
-        log_warn("start may require sudo to mount FUSE");
-    }
-    {
-        struct stat st;
-        if (lstat(cfg()->mount, &st) != 0 && errno == ENOTCONN) {
-            log_warn("%s is a stale mount (run: fusermount -u %s)", cfg()->mount, cfg()->mount);
-            G_active_ctx = NULL;
-            return 1;
-        }
-    }
-    log_info("bucket=%s", cfg()->bucket);
-    log_info("mount=%s", cfg()->mount);
-    log_info("cache=%s", paths()->root);
-    if (cfg()->workdir[0]) {
-        log_info("workdir=%s (prefetch)", cfg()->workdir);
-        if (prefetch_workdir() != 0) {
-            G_active_ctx = NULL;
-            return 1;
-        }
-    } else {
-        log_info("workdir not set (read-only)");
-    }
-    FILE *pf = fopen(paths()->pid, "w");
-    if (pf) { fprintf(pf, "%d\n", getpid()); fclose(pf); }
     G_active_ctx = NULL;
     return 0;
 }
 
-static int run_commit_for_entry(const config_entry *entry, bool killfs) {
-    if (!entry) return 1;
-    bucket_ctx ctx = { .cfg = entry->cfg };
-    G_active_ctx = &ctx;
-    int rc = 0;
-    if (prepare_runtime(false) != 0) {
-        G_active_ctx = NULL;
-        return 1;
-    }
-    if (!cfg()->workdir[0]) {
-        rc = cmd_commit(killfs, true);
-        G_active_ctx = NULL;
-        return rc;
-    }
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) {
-        G_active_ctx = NULL;
-        return 1;
-    }
-    rc = cmd_commit(killfs, true);
-    curl_global_cleanup();
-    G_active_ctx = NULL;
-    return rc;
+static bool owns_mount(const char *path, unsigned long expected) {
+    unsigned long id = 0;
+    return mount_info(path, &id, false) == 1 && id == expected;
 }
 
-static int run_start_all(const config_list *list);
-
-static int run_start_selected(const config_entry *entry) {
-    if (!entry) return 1;
-    config_list tmp = { .items = (config_entry *)entry, .len = 1, .cap = 1 };
-    return run_start_all(&tmp);
+/* A lazily detached writable mount can still have users. Keep its backing
+ * directory out of the next run's scratch path before detaching it. */
+static int retire_busy_cache(const bucket_runtime *rt) {
+    char retired[PATH_MAX];
+    int n = snprintf(retired, sizeof(retired), "%s.detached-XXXXXX", rt->ctx.path.root);
+    if (n < 0 || (size_t)n >= sizeof(retired) || !mkdtemp(retired)) return -1;
+    if (rename(rt->ctx.path.root, retired) != 0) {
+        rmdir(retired);
+        return -1;
+    }
+    log_warn("busy workdir scratch retired at %s", retired);
+    return 0;
 }
 
-static int run_start_all(const config_list *list) {
-    if (!list || list->len == 0) return 1;
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) return 1;
-
-    bucket_runtime *rts = calloc(list->len, sizeof(*rts));
-    if (!rts) {
-        curl_global_cleanup();
-        return 1;
-    }
-
+static int quiesce(bucket_runtime *rts, size_t count, int stop_write) {
     int rc = 0;
-    for (size_t i = 0; i < list->len; i++) {
-        memset(&rts[i].ctx, 0, sizeof(rts[i].ctx));
-        dir_cache_init(&rts[i].ctx);
-        rts[i].ctx.cfg = list->items[i].cfg;
-        rts[i].fuse = NULL;
-        rts[i].start = false;
-        rts[i].thread_started = false;
-        rts[i].mount_done = false;
-        rts[i].mount_rc = 1;
-        if (prepare_and_prefetch(&rts[i]) != 0) {
-            rc = 1;
+    for (size_t i = count; i-- > 0;) {
+        bucket_runtime *rt = &rts[i];
+        if (!rt->bind_mounted) continue;
+        const char *path = rt->ctx.cfg.workdir;
+        if (!owns_mount(path, rt->bind_id)) {
+            log_warn("cannot verify owned bind mount at %s", path);
+            rc = -1;
             continue;
         }
-        rts[i].start = true;
-    }
-
-    size_t total_threads = 0;
-    start_state state;
-    start_state_init(&state, 0);
-
-    for (size_t i = 0; i < list->len; i++) {
-        if (!rts[i].start) continue;
-        rts[i].state = &state;
-        if (pthread_create(&rts[i].thread, NULL, fuse_thread_main, &rts[i]) != 0) {
-            log_warn("start thread failed for %s", rts[i].ctx.cfg.bucket);
-            rts[i].mount_rc = 1;
-            rts[i].mount_done = true;
-            rc = 1;
-            continue;
+        if (umount2(path, 0) != 0) {
+            log_warn("cannot quiesce %s: %s", path, strerror(errno));
+            rc = -1;
+            if (!owns_mount(path, rt->bind_id) || retire_busy_cache(rt) != 0 ||
+                umount2(path, MNT_DETACH) != 0) continue;
         }
-        rts[i].thread_started = true;
-        total_threads++;
+        rt->bind_mounted = false;
     }
-
-    if (total_threads == 0) {
-        start_state_destroy(&state);
-        for (size_t i = 0; i < list->len; i++) {
-            dir_cache_free(&rts[i].ctx);
-        }
-        free(rts);
-        curl_global_cleanup();
-        return 1;
-    }
-
-    state.total = total_threads;
-    pthread_mutex_lock(&state.lock);
-    while (state.mounted < state.total) {
-        pthread_cond_wait(&state.cond, &state.lock);
-    }
-    pthread_mutex_unlock(&state.lock);
-
-    sleep(5);
-    for (size_t i = 0; i < list->len; i++) {
-        if (!rts[i].thread_started || rts[i].mount_rc != 0) continue;
-        if (!rts[i].ctx.cfg.workdir[0]) continue;
-        G_active_ctx = &rts[i].ctx;
-        int b_rc = bind_mount_workdir();
-        if (b_rc == 0 && is_mountpoint(cfg()->workdir)) {
-            log_info("bind ok %s", cfg()->workdir);
-        } else if (b_rc != 0) {
-            log_warn("bind failed %s rc=%d", cfg()->workdir, b_rc);
-            rc = 1;
-        } else {
-            log_warn("bind not mounted %s", cfg()->workdir);
-            rc = 1;
-        }
-    }
-    G_active_ctx = NULL;
-
-    log_info("start ready buckets=%zu", list->len);
-    while (!G_shutdown) {
-        pause();
-    }
-    log_info("shutdown signal received");
-
-    log_info("shutdown unmount workdir");
-    for (size_t i = 0; i < list->len; i++) {
-        G_active_ctx = &rts[i].ctx;
-        (void)unmount_workdir_bind();
-    }
-    G_active_ctx = NULL;
-
-    log_info("shutdown stop fuse loops");
-    for (size_t i = 0; i < list->len; i++) {
-        if (!rts[i].thread_started || !rts[i].fuse) continue;
-        fuse_exit(rts[i].fuse);
-    }
-
-    log_info("shutdown unmount fuse");
-    for (size_t i = 0; i < list->len; i++) {
-        G_active_ctx = &rts[i].ctx;
-        if (is_mountpoint(cfg()->mount)) {
-            if (unmount_path(cfg()->mount, "fuse") != 0 &&
-                is_mountpoint(cfg()->mount)) {
-                if (umount2(cfg()->mount, MNT_DETACH) == 0) {
-                    log_info("umount fuse %s (lazy)", cfg()->mount);
-                }
+    atomic_store(&G_stop_workers, true);
+    close(stop_write);
+    for (size_t i = count; i-- > 0;) {
+        bucket_runtime *rt = &rts[i];
+        if (rt->thread_started) pthread_join(rt->thread, NULL);
+        if (!rt->fuse) continue;
+        if (rt->fuse_mounted) {
+            const char *path = rt->ctx.cfg.mount;
+            if (rt->bind_mounted || !owns_mount(path, rt->fuse_id)) {
+                log_warn("cannot release owned FUSE mount at %s", path);
+                rc = -1;
+            } else {
+                /* libfuse closes its session fd before unmounting, which avoids
+                 * synchronous unmount waiting on the stopped request loop. */
+                fuse_unmount(rt->fuse);
+                if (mount_info(path, NULL, false) != 0) rc = -1;
             }
         }
-        kill_fusermount_for_mount(cfg()->mount);
+        fuse_destroy(rt->fuse);
     }
-    G_active_ctx = NULL;
-
-    log_info("shutdown sync workdir");
-    G_abort_transfers = 0;
-    for (size_t i = 0; i < list->len; i++) {
-        G_active_ctx = &rts[i].ctx;
-        if (!cfg()->workdir[0]) {
-            log_info("shutdown sync skip bucket=%s (no workdir)", cfg()->bucket);
-            continue;
-        }
-        log_info("shutdown sync bucket=%s", cfg()->bucket);
-        if (cmd_commit(false, false) != 0) rc = 1;
-    }
-    G_active_ctx = NULL;
-    log_info("shutdown done");
-    return rc;
-
-    start_state_destroy(&state);
-    for (size_t i = 0; i < list->len; i++) {
-        dir_cache_free(&rts[i].ctx);
-    }
-    free(rts);
-    curl_global_cleanup();
     return rc;
 }
 
-static int run_commit_all(const config_list *list, bool killfs) {
-    if (!list || list->len == 0) return 1;
+/* A configured marker is excluded from prefetch and is never synthesized here. */
+typedef struct {
+    const char *workdir;
+    const char *marker;
+    int marker_fd;
+} commit_state;
+
+static int upload_file(int fd, const char *workdir, const char *relative) {
+    if (termination_requested()) return -1;
+    char key[PATH_MAX], source[64];
+    int n = snprintf(key, sizeof(key), "%s/%s", workdir, relative);
+    if (n < 0 || (size_t)n >= sizeof(key)) return -1;
+    snprintf(source, sizeof(source), "/proc/self/fd/%d", fd);
+    log_info("upload %s", key);
+    int rc = s3_upload(key, source);
+    if (rc != 0) log_warn("upload failed: %s (%d)", key, rc);
+    return rc;
+}
+
+static int commit_directory(int fd, const char *relative, commit_state *state) {
+    int scan = open_scratch(fd, ".", O_RDONLY | O_DIRECTORY);
+    if (scan < 0) return -1;
+    DIR *dir = fdopendir(scan);
+    if (!dir) {
+        close(scan);
+        return -1;
+    }
     int rc = 0;
+    for (;;) {
+        if (termination_requested()) {
+            rc = -1;
+            break;
+        }
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) rc = -1;
+            break;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+
+        char child[PATH_MAX];
+        int len = snprintf(child, sizeof(child), "%s%s%s", relative,
+                           *relative ? "/" : "", entry->d_name);
+        struct stat st;
+        if (len < 0 || (size_t)len >= sizeof(child) ||
+            fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            rc = -1;
+            break;
+        }
+        if (!S_ISDIR(st.st_mode) && (!S_ISREG(st.st_mode) || st.st_nlink != 1)) continue;
+        int item = open_scratch(fd, entry->d_name, O_RDONLY | O_NONBLOCK |
+                                (S_ISDIR(st.st_mode) ? O_DIRECTORY : 0));
+        struct stat opened;
+        if (item < 0 || fstat(item, &opened) != 0 ||
+            opened.st_dev != st.st_dev || opened.st_ino != st.st_ino) {
+            if (item >= 0) close(item);
+            rc = -1;
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            rc = commit_directory(item, child, state);
+        } else if (!strcmp(child, state->marker)) {
+            state->marker_fd = item;
+            continue;
+        } else {
+            rc = upload_file(item, state->workdir, child);
+        }
+        close(item);
+        if (rc != 0) break;
+    }
+    closedir(dir);
+    return rc;
+}
+
+static int commit_bucket(bucket_runtime *rt) {
+    G_active_ctx = &rt->ctx;
+    if (!*cfg()->workdir) return 0;
+    const char *workdir = cfg()->workdir + strlen(cfg()->mount) + 1;
+    int fd = open_scratch(rt->cache_fd, workdir, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return -1;
+    commit_state state = {
+        .workdir = cfg()->workdir,
+        .marker = cfg()->lastuploadfile,
+        .marker_fd = -1,
+    };
+    int rc = commit_directory(fd, "", &state);
+    close(fd);
+    if (rc == 0 && termination_requested()) rc = -1;
+    if (state.marker_fd >= 0) {
+        if (rc == 0) rc = upload_file(state.marker_fd, state.workdir, state.marker);
+        close(state.marker_fd);
+    }
+    if (rc != 0) log_warn("commit failed for %s", cfg()->bucket);
+    return rc;
+}
+
+typedef struct {
+    unsigned char fingerprint[SHA256_DIGEST_LENGTH];
+    uint64_t mount_namespace;
+} commit_request;
+
+typedef struct {
+    char directory[64];
+    char lock_name[80];
+    char log_name[80];
+    struct sockaddr_un address;
+    int directory_fd;
+    int lock_fd;
+    int listener;
+} control_endpoint;
+
+static void describe_control(control_endpoint *control, const char *config_file) {
+    char hash[65];
+    sha256_hex(config_file, strlen(config_file), hash);
+    *control = (control_endpoint){
+        .directory_fd = -1, .lock_fd = -1, .listener = -1,
+        .address.sun_family = AF_UNIX,
+    };
+    snprintf(control->directory, sizeof(control->directory), "/tmp/bucketfs-%lu",
+             (unsigned long)geteuid());
+    snprintf(control->lock_name, sizeof(control->lock_name), "%s.lock", hash);
+    snprintf(control->log_name, sizeof(control->log_name), "%s.log", hash);
+    /* uid_t is at most 32 bits on Linux. This fixed path fits in sun_path. */
+    snprintf(control->address.sun_path, sizeof(control->address.sun_path),
+             "/tmp/bucketfs-%lu/%s.sock", (unsigned long)geteuid(), hash);
+}
+
+static int open_control_dir(const control_endpoint *control) {
+    int fd = open(control->directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || st.st_uid != geteuid() ||
+                    (st.st_mode & 0777) != 0700)) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+static int lock_control(control_endpoint *control) {
+    if (mkdir(control->directory, 0700) != 0 && errno != EEXIST) return -1;
+    control->directory_fd = open_control_dir(control);
+    if (control->directory_fd < 0 || flock(control->directory_fd, LOCK_EX) != 0) return -1;
+
+    /* Serialize unlink and acquisition so a lock inode cannot split across runs. */
+    int fd = openat(control->directory_fd, control->lock_name,
+                    O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        control->lock_fd = fd;
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    flock(control->directory_fd, LOCK_UN);
+    if (control->lock_fd < 0) return -1;
+    if (unlink(control->address.sun_path) != 0 && errno != ENOENT) return -1;
+    return 0;
+}
+
+static int listen_control(control_endpoint *control) {
+    control->listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (control->listener < 0 ||
+        bind(control->listener, (struct sockaddr *)&control->address, sizeof(control->address)) != 0 ||
+        listen(control->listener, 4) != 0) return -1;
+    return 0;
+}
+
+static void release_control(control_endpoint *control) {
+    if (control->listener >= 0) close(control->listener);
+    if (control->lock_fd >= 0) {
+        unlink(control->address.sun_path);
+        if (flock(control->directory_fd, LOCK_EX) == 0) {
+            unlinkat(control->directory_fd, control->lock_name, 0);
+            close(control->lock_fd);
+            flock(control->directory_fd, LOCK_UN);
+        } else {
+            close(control->lock_fd);
+        }
+    }
+    if (control->directory_fd >= 0) close(control->directory_fd);
+}
+
+static bool same_user(int fd) {
+    struct ucred peer;
+    socklen_t len = sizeof(peer);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
+           len == sizeof(peer) && peer.uid == geteuid();
+}
+
+static bool send_packet(int fd, const void *data, size_t size) {
+    ssize_t n;
+    do {
+        n = send(fd, data, size, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)size;
+}
+
+static bool receive_packet(int fd, void *data, size_t size) {
+    ssize_t n;
+    do {
+        n = recv(fd, data, size, MSG_TRUNC);
+    } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)size;
+}
+
+static int await_commit(int listener, int failed, const commit_request *expected) {
+    struct pollfd fds[] = {
+        { .fd = G_signal_fd, .events = POLLIN },
+        { .fd = failed, .events = POLLIN },
+        { .fd = listener, .events = POLLIN },
+    };
+    for (;;) {
+        fds[2].fd = listener;
+        int rc = poll(fds, 3, -1);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0 || fds[0].revents || fds[1].revents) return -1;
+        if (!(fds[2].revents & POLLIN)) return -1;
+        int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (client < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return -1;
+        }
+        fds[2].fd = client;
+        rc = poll(fds, 3, 2000);
+        if (rc < 0 || fds[0].revents || fds[1].revents) {
+            close(client);
+            return -1;
+        }
+        commit_request request;
+        if (rc > 0 && (fds[2].revents & POLLIN) && same_user(client) &&
+            receive_packet(client, &request, sizeof(request)) &&
+            request.mount_namespace == expected->mount_namespace &&
+            CRYPTO_memcmp(request.fingerprint, expected->fingerprint,
+                          sizeof(request.fingerprint)) == 0) {
+            return client;
+        }
+        unsigned char failed_status = 1;
+        (void)send_packet(client, &failed_status, sizeof(failed_status));
+        close(client);
+    }
+}
+
+static int redirect_daemon(const control_endpoint *control) {
+    int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int log = openat(control->directory_fd, control->log_name,
+                     O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int rc = -1;
+    if (input >= 0 && log >= 0 && dup2(input, STDIN_FILENO) >= 0 &&
+        dup2(log, STDOUT_FILENO) >= 0 && dup2(log, STDERR_FILENO) >= 0) rc = 0;
+    if (input >= 0) close(input);
+    if (log >= 0) close(log);
+    return rc;
+}
+
+static int run_daemon(control_endpoint *control, const config_list *list,
+                      const commit_request *request, const sigset_t *signals, int readiness) {
+    int rc = 1, client = -1;
+    int stop[2] = {-1, -1}, failed[2] = {-1, -1}, mounted[2] = {-1, -1};
+    bucket_runtime *rts = NULL;
+    bool curl_ready = false;
+
+    if (setsid() < 0 || chdir("/") != 0 || lock_control(control) != 0 ||
+        redirect_daemon(control) != 0) goto cleanup;
+    signal(SIGPIPE, SIG_IGN);
+    G_signal_fd = signalfd(-1, signals, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (G_signal_fd < 0 || pipe2(stop, O_CLOEXEC) != 0 ||
+        pipe2(failed, O_CLOEXEC | O_NONBLOCK) != 0 ||
+        pipe2(mounted, O_CLOEXEC | O_NONBLOCK) != 0) goto cleanup;
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) goto cleanup;
+    curl_ready = true;
+    rts = calloc(list->len, sizeof(*rts));
+    if (!rts) goto cleanup;
+
+    if (initialize_buckets(rts, list, stop[0], failed[1], mounted[1]) != 0) {
+        log_warn("startup preparation failed");
+        goto drain;
+    }
     for (size_t i = 0; i < list->len; i++) {
-        int c_rc = run_commit_for_entry(&list->items[i], killfs);
-        if (c_rc != 0) rc = 1;
+        if (termination_requested() || mount_bucket(&rts[i], mounted[0], failed[0]) != 0) {
+            log_warn("mount initialization failed for %s", rts[i].ctx.cfg.bucket);
+            goto drain;
+        }
+    }
+
+    struct pollfd worker = { .fd = failed[0], .events = POLLIN };
+    if (termination_requested() || poll(&worker, 1, 0) != 0 || listen_control(control) != 0)
+        goto drain;
+    unsigned char ready = 0;
+    if (!send_packet(readiness, &ready, sizeof(ready))) goto drain;
+    close(readiness);
+    readiness = -1;
+    log_info("ready: %zu bucket(s)", list->len);
+    client = await_commit(control->listener, failed[0], request);
+
+drain:
+    if (control->listener >= 0) {
+        close(control->listener);
+        control->listener = -1;
+    }
+    G_active_ctx = NULL;
+    int drained = quiesce(rts, list->len, stop[1]);
+    stop[1] = -1;
+    /* Check worker failures again: one can occur as commit is being admitted. */
+    struct pollfd worker_status = { .fd = failed[0], .events = POLLIN };
+    if (client >= 0 && drained == 0 && poll(&worker_status, 1, 0) == 0 &&
+        !termination_requested()) {
+        rc = 0;
+        for (size_t i = 0; i < list->len; i++) {
+            if (termination_requested() || commit_bucket(&rts[i]) != 0) rc = 1;
+        }
+    }
+    G_active_ctx = NULL;
+    if (client >= 0) log_info("commit %s", rc == 0 ? "succeeded" : "failed");
+
+cleanup:
+    if (rts) {
+        for (size_t i = 0; i < list->len; i++) {
+            bucket_runtime *rt = &rts[i];
+            if (*rt->ctx.path.staging) rmdir(rt->ctx.path.staging);
+            if (rt->cache_fd >= 0) close(rt->cache_fd);
+            if (rt->mount_fd >= 0) close(rt->mount_fd);
+            dir_cache_free(&rt->ctx);
+        }
+        free(rts);
+    }
+    if (curl_ready) curl_global_cleanup();
+    for (size_t i = 0; i < 2; i++) {
+        if (stop[i] >= 0) close(stop[i]);
+        if (failed[i] >= 0) close(failed[i]);
+        if (mounted[i] >= 0) close(mounted[i]);
+    }
+    if (G_signal_fd >= 0) close(G_signal_fd);
+    release_control(control);
+    unsigned char status = rc != 0;
+    if (client >= 0) {
+        (void)send_packet(client, &status, sizeof(status));
+        close(client);
+    }
+    if (readiness >= 0) {
+        (void)send_packet(readiness, &status, sizeof(status));
+        close(readiness);
     }
     return rc;
+}
+
+static int start_daemon(control_endpoint *control, const config_list *list,
+                        const commit_request *request) {
+    sigset_t signals, previous;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGINT);
+    int ready[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ready) != 0) return 1;
+    if (sigprocmask(SIG_BLOCK, &signals, &previous) != 0) {
+        close(ready[0]);
+        close(ready[1]);
+        return 1;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        close(ready[0]);
+        _exit(run_daemon(control, list, request, &signals, ready[1]));
+    }
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+    close(ready[1]);
+    unsigned char status;
+    bool success = child > 0 && receive_packet(ready[0], &status, sizeof(status)) && status == 0;
+    close(ready[0]);
+    if (!success) {
+        if (child > 0) while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        log_warn("start failed (runtime may already be active); log: %s/%s",
+                 control->directory, control->log_name);
+        return 1;
+    }
+    printf("BucketFS ready (%zu bucket%s)\n", list->len, list->len == 1 ? "" : "s");
+    return 0;
+}
+
+static int request_commit(control_endpoint *control, const commit_request *request) {
+    int directory = open_control_dir(control);
+    int fd = directory >= 0 ? socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) : -1;
+    if (directory >= 0) close(directory);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&control->address, sizeof(control->address)) != 0 ||
+        !same_user(fd)) {
+        if (fd >= 0) close(fd);
+        log_warn("no active daemon for this configuration");
+        return 1;
+    }
+    unsigned char status;
+    bool success = send_packet(fd, request, sizeof(*request)) &&
+                   receive_packet(fd, &status, sizeof(status)) && status == 0;
+    close(fd);
+    if (!success) {
+        log_warn("commit failed or configuration has changed; log: %s/%s",
+                 control->directory, control->log_name);
+        return 1;
+    }
+    puts("BucketFS commit succeeded");
+    return 0;
+}
+
+static void print_usage(FILE *out) {
+    fputs("Usage:\n  bucketfs start [-f <config>]\n  bucketfs commit [-f <config>]\n"
+          "Default configuration: " DEFAULT_CONFIG_PATH "\n", out);
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        print_usage(argv[0]);
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        print_usage(stdout);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts(VERSION_STR);
+        return 0;
+    }
+    if ((argc != 2 && argc != 4) || (strcmp(argv[1], "start") && strcmp(argv[1], "commit")) ||
+        (argc == 4 && (strcmp(argv[2], "-f") || !argv[3][0] || argv[3][0] == '-'))) {
+        print_usage(stderr);
         return 1;
     }
 
+    const char *config_path = argc == 4 ? argv[3] : DEFAULT_CONFIG_PATH;
+    char config_file[PATH_MAX];
+    config_list list = {0};
+    struct stat ns;
+    if (!realpath(config_path, config_file) || stat("/proc/self/ns/mnt", &ns) != 0 ||
+        load_config_all(config_file, &list) != 0 || validate_config(&list) != 0) {
+        config_list_free(&list);
+        log_warn("cannot use the requested configuration");
+        return 1;
+    }
+
+    commit_request request = { .mount_namespace = (uint64_t)ns.st_ino };
+    SHA256((const unsigned char *)list.items, list.len * sizeof(*list.items), request.fingerprint);
+    control_endpoint control;
+    describe_control(&control, config_file);
     G_progname = argv[0];
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-
-    const char *cmd = argv[1];
-    const char *cfg = DEFAULT_CONFIG_PATH;
-    const char *section = NULL;
-    bool killfs = false;
-    bool foreground = false;
-
-    for (int i = 2; i < argc; i++) {
-        if (!strcmp(argv[i], "-f")) {
-            if (i + 1 >= argc) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            cfg = argv[++i];
-        } else if (!strcmp(argv[i], "-c")) {
-            if (i + 1 >= argc) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            section = argv[++i];
-        } else if (!strcmp(argv[i], "--kill")) {
-            killfs = true;
-        } else if (!strcmp(argv[i], "-foreground") || !strcmp(argv[i], "-g")) {
-            foreground = true;
-        }
-    }
-
-    if (!strcmp(cmd, "stop")) {
-        log_warn("stop is handled by SIGTERM; use systemctl stop bucketfs.service");
-        return 1;
-    }
-
-    config_list configs = {0};
-    if (load_config_all(cfg, &configs) != 0) {
-        log_warn("config load failed %s", cfg);
-        return 1;
-    }
-
-    const config_entry *entry = section ? config_list_find(&configs, section) : NULL;
-    int rc = 1;
-
-    if (!strcmp(cmd, "start")) {
-        if (!foreground) {
-            if (daemonize_to_log(DEFAULT_LOG_PATH) != 0) {
-                log_warn("daemonize failed (log=%s)", DEFAULT_LOG_PATH);
-                return 1;
-            }
-        }
-        if (section) {
-            if (!entry) {
-                log_warn("config section not found %s", section);
-                rc = 1;
-            } else {
-                rc = run_start_selected(entry);
-            }
-        } else {
-            rc = run_start_all(&configs);
-        }
-    } else if (!strcmp(cmd, "commit")) {
-        if (section) {
-            if (!entry) {
-                log_warn("config section not found %s", section);
-                rc = 1;
-            } else {
-                rc = run_commit_for_entry(entry, killfs);
-            }
-        } else {
-            rc = run_commit_all(&configs, killfs);
-        }
-    } else {
-        print_usage(argv[0]);
-        rc = 1;
-    }
-
-    config_list_free(&configs);
+    umask(0077);
+    int rc = !strcmp(argv[1], "start") ? start_daemon(&control, &list, &request)
+                                      : request_commit(&control, &request);
+    config_list_free(&list);
     return rc;
 }
