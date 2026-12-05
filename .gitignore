@@ -1,0 +1,22 @@
+# Compiled outputs and packages
+/src/bucketfs
+/build/
+*.o
+*.d
+*.deb
+
+# Local configuration, credentials and private project metadata
+/bucketfs.conf
+/.conf
+/.config
+/.env
+/.env.*
+/.agents/
+/public/
+/deb-package/upload.sh
+/deb-package/install-bucketfs.sh
+/URL
+
+# Local tooling
+*.swp
+.DS_Store

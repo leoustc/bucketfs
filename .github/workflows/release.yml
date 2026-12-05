@@ -1,0 +1,55 @@
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags:
+      - '*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfuse3-dev libcurl4-openssl-dev libssl-dev
+      - name: Build Debian package
+        run: make build
+      - name: Verify package metadata and ownership
+        run: |
+          set -eu
+          version="$(cat VERSION)"
+          arch="$(dpkg --print-architecture)"
+          pkg="build/bucketfs_${version}_${arch}.deb"
+          test "$(dpkg-deb -f "$pkg" Version)" = "$version"
+          dpkg-deb --fsys-tarfile "$pkg" | tar --numeric-owner -tvf - | awk '{if ($2 != "0/0") bad=1} END {exit bad}'
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
+            test "$GITHUB_REF_NAME" = "$version"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bucketfs-deb
+          path: build/*.deb
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bucketfs-deb
+          path: build
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: build/*.deb
+          fail_on_unmatched_files: true
