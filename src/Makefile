@@ -22,7 +22,7 @@ BIN := bucketfs
 all: $(BIN)
 
 $(BIN): $(SRC) ../VERSION
-	$(CC) $(CFLAGS) $(FUSE_CFLAGS) -o $@ $(SRC) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(FUSE_CFLAGS) -o $@ $(SRC) $(LDLIBS)
 
 install: $(BIN)
 	install -d /usr/local/bin

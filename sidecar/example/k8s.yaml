@@ -1,0 +1,285 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rustfs
+  labels:
+    app: rustfs
+spec:
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/os: linux
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+  containers:
+    - name: rustfs
+      image: rustfs/rustfs:latest
+      ports:
+        - name: s3
+          containerPort: 9000
+      readinessProbe:
+        tcpSocket:
+          port: s3
+      env:
+        - name: RUSTFS_ADDRESS
+          value: ":9000"
+        - name: RUSTFS_VOLUMES
+          value: /data
+        - name: RUSTFS_CONSOLE_ENABLE
+          value: "false"
+        - name: RUSTFS_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: bucketfs-demo-s3
+              key: access-key
+        - name: RUSTFS_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: bucketfs-demo-s3
+              key: secret-key
+      volumeMounts:
+        - name: storage
+          mountPath: /data
+  volumes:
+    - name: storage
+      emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs
+spec:
+  type: ClusterIP
+  selector:
+    app: rustfs
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: s3
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bucketfs-demo
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bucketfs-demo
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [bucketfs-demo]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bucketfs-demo
+subjects:
+  - kind: ServiceAccount
+    name: bucketfs-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bucketfs-demo
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bucketfs-demo
+spec:
+  serviceAccountName: bucketfs-demo
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/os: linux
+  restartPolicy: Always
+  terminationGracePeriodSeconds: 300
+  initContainers:
+    - name: seed
+      image: public.ecr.aws/aws-cli/aws-cli:2.27.41
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      env:
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: bucketfs-demo-s3
+              key: access-key
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: bucketfs-demo-s3
+              key: secret-key
+        - name: AWS_DEFAULT_REGION
+          value: us-east-1
+        - name: AWS_EC2_METADATA_DISABLED
+          value: "true"
+        - name: AWS_MAX_ATTEMPTS
+          value: "1"
+        - name: AWS_REQUEST_CHECKSUM_CALCULATION
+          value: when_required
+        - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+          value: when_required
+        # Optional: jobs/<previous Pod UID> with a published completion marker.
+        - name: RECOVERY_PREFIX
+          value: ""
+      command: [/bin/sh, -ec]
+      args:
+        - |
+          s3() {
+            aws --endpoint-url http://rustfs:9000 --cli-connect-timeout 2 --cli-read-timeout 3 "$@"
+          }
+          attempts=15
+          until s3 s3api list-buckets >/dev/null 2>&1; do
+            attempts=$((attempts - 1))
+            if [ "$attempts" -eq 0 ]; then
+              echo 'RustFS did not become accessible' >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          if ! s3 s3api head-bucket --bucket workspace >/dev/null 2>&1; then
+            s3 s3api create-bucket --bucket workspace || s3 s3api head-bucket --bucket workspace
+          fi
+          if [ -n "$RECOVERY_PREFIX" ]; then
+            case "$RECOVERY_PREFIX" in
+              jobs/*) ;;
+              *) echo 'RECOVERY_PREFIX must be a previous jobs/<Pod UID> prefix' >&2; exit 1 ;;
+            esac
+            [ "$RECOVERY_PREFIX" != "jobs/$POD_UID" ]
+            s3 s3api head-object --bucket workspace --key "$RECOVERY_PREFIX/.bucketfs-committed" >/dev/null
+            s3 s3 cp "s3://workspace/$RECOVERY_PREFIX/" "s3://workspace/jobs/$POD_UID/" \
+              --recursive --exclude '.bucketfs-committed'
+          else
+            printf 'seeded input\n' >/tmp/bucketfs-demo-input.txt
+            s3 s3api put-object --bucket workspace --key "jobs/$POD_UID/input.txt" --body /tmp/bucketfs-demo-input.txt
+          fi
+    - name: bucketfs
+      image: bucketfs-sidecar:0.2.3
+      imagePullPolicy: IfNotPresent
+      restartPolicy: Always
+      securityContext:
+        runAsUser: 0
+        privileged: true
+      env:
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: BUCKETFS_BUCKET
+          value: workspace
+        - name: BUCKETFS_ENDPOINT
+          value: http://rustfs:9000
+        - name: BUCKETFS_REGION
+          value: us-east-1
+        - name: BUCKETFS_WORKDIR_PREFIX
+          value: jobs/$(POD_UID)
+        - name: BUCKETFS_WORKDIR_UID
+          value: "10001"
+        - name: BUCKETFS_WORKDIR_GID
+          value: "10001"
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: bucketfs-demo-s3
+              key: access-key
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: bucketfs-demo-s3
+              key: secret-key
+      startupProbe:
+        exec:
+          command: [/usr/bin/test, -f, /run/bucketfs/ready]
+        periodSeconds: 1
+        failureThreshold: 300
+      volumeMounts:
+        - name: scratch
+          mountPath: /var/lib/bucketfs/cache
+        - name: kube-auth
+          mountPath: /var/run/secrets/bucketfs
+          readOnly: true
+  containers:
+    - name: app
+      image: debian:bookworm-slim
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+      env:
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          exec 9</run/writer-gate/lock
+          flock -s 9
+          [ ! -e /run/writer-gate/sealed ]
+          "$@" &
+          writer=$!
+          trap 'trap "" TERM INT; kill -TERM "$writer" 2>/dev/null || :; wait "$writer" || :; exit 0' TERM INT
+          wait "$writer"
+        - writer-gate
+      args:
+        - /bin/sh
+        - -ec
+        - |
+          trap 'exit 0' TERM INT
+          cat /workdir/input.txt
+          if [ ! -f /workdir/output.txt ]; then
+            tr '[:lower:]' '[:upper:]' </workdir/input.txt >/workdir/output.tmp
+            mv /workdir/output.tmp /workdir/output.txt
+          fi
+          sleep infinity &
+          wait "$!"
+      volumeMounts:
+        - name: scratch
+          mountPath: /workdir
+          subPathExpr: .workspace/jobs/$(POD_UID)
+        - name: scratch
+          mountPath: /run/writer-gate
+          subPath: bucketfs-sidecar-control/writers
+          readOnly: true
+  volumes:
+    - name: scratch
+      emptyDir: {}
+    - name: kube-auth
+      projected:
+        defaultMode: 0400
+        sources:
+          - serviceAccountToken:
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+                - key: ca.crt
+                  path: ca.crt

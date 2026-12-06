@@ -2137,7 +2137,7 @@ static int open_cache_base(const char *path) {
     return fd;
 }
 
-static int lock_runtime_paths(bucket_runtime *rt) {
+static int lock_mountpoint(bucket_runtime *rt) {
     const config_t *c = &rt->ctx.cfg;
     if (mount_info(c->mount, NULL, true) != 0) return -1;
     if (mkdir(c->mount, 0755) != 0 && errno != EEXIST) return -1;
@@ -2162,16 +2162,18 @@ static int lock_runtime_paths(bucket_runtime *rt) {
     }
     if (errno) empty = false;
     closedir(dir);
-    if (!empty) {
-        log_warn("mountpoint must be empty: %s", c->mount);
-        return -1;
-    }
+    if (!empty) log_warn("mountpoint must be empty: %s", c->mount);
+    return empty ? 0 : -1;
+}
 
+static int lock_runtime_paths(bucket_runtime *rt, bool attach) {
+    const config_t *c = &rt->ctx.cfg;
+    if (!attach && lock_mountpoint(rt) != 0) return -1;
     int base = open_cache_base(c->cachepath);
     if (base < 0) return -1;
     char name[sizeof(c->bucket) + 1];
     snprintf(name, sizeof(name), ".%s", c->bucket);
-    if (mkdirat(base, name, 0700) == 0 || errno == EEXIST)
+    if (attach || mkdirat(base, name, 0700) == 0 || errno == EEXIST)
         rt->cache_fd = open_scratch(base, name, O_RDONLY | O_DIRECTORY);
     close(base);
     if (rt->cache_fd < 0 || flock(rt->cache_fd, LOCK_EX | LOCK_NB) != 0 ||
@@ -2182,7 +2184,7 @@ static int lock_runtime_paths(bucket_runtime *rt) {
 }
 
 static int initialize_buckets(bucket_runtime *rts, const config_list *list,
-                              int stop_fd, int failed_fd, int ready_fd) {
+                              int stop_fd, int failed_fd, int ready_fd, bool attach) {
     for (size_t i = 0; i < list->len; i++) {
         bucket_runtime *rt = &rts[i];
         rt->ctx.cfg = list->items[i].cfg;
@@ -2210,10 +2212,21 @@ static int initialize_buckets(bucket_runtime *rts, const config_list *list,
     }
     /* Claim all paths before changing any disposable data. */
     for (size_t i = 0; i < list->len; i++) {
-        if (termination_requested() || lock_runtime_paths(&rts[i]) != 0) {
+        if (termination_requested() || lock_runtime_paths(&rts[i], attach) != 0) {
             log_warn("cannot exclusively own runtime paths for %s", rts[i].ctx.cfg.bucket);
             return -1;
         }
+    }
+    if (attach) {
+        /* The sidecar already validated its Pod-local initialization identity.
+         * The app accesses the native directory directly, without our mounts.
+         * Leave the baseline empty so commit will upload all eligible files. */
+        const config_t *c = &rts[0].ctx.cfg;
+        const char *relative = c->workdir + strlen(c->mount) + 1;
+        int fd = open_scratch(rts[0].cache_fd, relative, O_RDONLY | O_DIRECTORY);
+        if (fd < 0) return -1;
+        close(fd);
+        return 0;
     }
     for (size_t i = 0; i < list->len; i++) {
         bucket_runtime *rt = &rts[i];
@@ -2686,7 +2699,8 @@ static int redirect_daemon(const control_endpoint *control) {
 }
 
 static int run_daemon(control_endpoint *control, const config_list *list,
-                      const commit_request *request, const sigset_t *signals, int readiness) {
+                      const commit_request *request, const sigset_t *signals, int readiness,
+                      bool attach) {
     int rc = 1, client = -1;
     int stop[2] = {-1, -1}, failed[2] = {-1, -1}, mounted[2] = {-1, -1};
     bucket_runtime *rts = NULL;
@@ -2704,11 +2718,11 @@ static int run_daemon(control_endpoint *control, const config_list *list,
     rts = calloc(list->len, sizeof(*rts));
     if (!rts) goto cleanup;
 
-    if (initialize_buckets(rts, list, stop[0], failed[1], mounted[1]) != 0) {
+    if (initialize_buckets(rts, list, stop[0], failed[1], mounted[1], attach) != 0) {
         log_warn("startup preparation failed");
         goto drain;
     }
-    for (size_t i = 0; i < list->len; i++) {
+    for (size_t i = 0; !attach && i < list->len; i++) {
         if (termination_requested() || mount_bucket(&rts[i], mounted[0], failed[0]) != 0) {
             log_warn("mount initialization failed for %s", rts[i].ctx.cfg.bucket);
             goto drain;
@@ -2779,7 +2793,7 @@ cleanup:
 }
 
 static int start_daemon(control_endpoint *control, const config_list *list,
-                        const commit_request *request) {
+                        const commit_request *request, bool attach) {
     sigset_t signals, previous;
     sigemptyset(&signals);
     sigaddset(&signals, SIGTERM);
@@ -2794,7 +2808,7 @@ static int start_daemon(control_endpoint *control, const config_list *list,
     pid_t child = fork();
     if (child == 0) {
         close(ready[0]);
-        _exit(run_daemon(control, list, request, &signals, ready[1]));
+        _exit(run_daemon(control, list, request, &signals, ready[1], attach));
     }
     sigprocmask(SIG_SETMASK, &previous, NULL);
     close(ready[1]);
@@ -2871,8 +2885,19 @@ int main(int argc, char **argv) {
     describe_control(&control, config_file);
     G_progname = argv[0];
     umask(0077);
-    int rc = !strcmp(argv[1], "start") ? start_daemon(&control, &list, &request)
-                                      : request_commit(&control, &request);
+    bool start = !strcmp(argv[1], "start");
+    bool attach = false;
+#ifdef BUCKETFS_ENABLE_SIDECAR
+    const char *mode = getenv("BUCKETFS_SIDECAR_ATTACH");
+    attach = start && mode && !strcmp(mode, "1");
+    if (attach && (list.len != 1 || !*list.items[0].cfg.workdir)) {
+        log_warn("sidecar attach requires exactly one writable workdir");
+        config_list_free(&list);
+        return 1;
+    }
+#endif
+    int rc = start ? start_daemon(&control, &list, &request, attach)
+                   : request_commit(&control, &request);
     config_list_free(&list);
     return rc;
 }

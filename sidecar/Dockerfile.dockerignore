@@ -1,0 +1,9 @@
+**
+!VERSION
+!src/
+src/**
+!src/Makefile
+!src/bucketfs.c
+!sidecar/
+sidecar/**
+!sidecar/entrypoint.sh

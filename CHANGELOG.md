@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Added a reusable Kubernetes BucketFS sidecar image and a RustFS deployment
+  example under `sidecar/example/`. The application receives a native POSIX
+  workdir on disk-backed `emptyDir`, without S3 credentials or BucketFS commands.
+- Added Pod-local initialization and non-destructive same-Pod sidecar recovery.
+  Standalone BucketFS retains its fresh-start behavior; no PVC is required.
+- Added startup gating, verified graceful Pod deletion and writer quiescence,
+  and sidecar-owned marker-last S3 publication.
+- Verified native NVMe-backed ext4 workdir access, one application restart,
+  one sidecar restart, data preservation, and final publication in a live
+  MicroK8s/RustFS smoke test. See [SMOKETEST.md](sidecar/example/SMOKETEST.md).
+
 ## 0.2.3
 
 - Added automatic multipart uploads for files at or above 64 MiB, with bounded streaming, part retries, and best-effort cleanup of known incomplete uploads.

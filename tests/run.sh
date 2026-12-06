@@ -6,7 +6,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 make -C "$root/src" all
 version=$(cat "$root/VERSION")
-cc -O2 -Wall -Wextra -pthread -D_FILE_OFFSET_BITS=64 -DS3_MULTIPART_PART_SIZE=64 "-DVERSION_STR=\"$version\"" \
+cc -O2 -Wall -Wextra -pthread -D_FILE_OFFSET_BITS=64 -DS3_MULTIPART_PART_SIZE=64 -DBUCKETFS_ENABLE_SIDECAR "-DVERSION_STR=\"$version\"" \
     $(pkg-config fuse3 expat --cflags) "$root/src/bucketfs.c" "$root/tests/mount_shim.c" \
     -Wl,--wrap=mkdir,--wrap=open64,--wrap=fopen64,--wrap=fuse_mount,--wrap=fuse_unmount \
     -Wl,--wrap=fuse_session_fd,--wrap=mount,--wrap=umount2 \

@@ -655,6 +655,54 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(s3.objects[prefix + name], data)
         self.assertEqual(s3.bad_signatures, [])
 
+    def test_sidecar_attach_preserves_workdir_and_uploads_without_baseline(self):
+        s3, bucket, root = self.multipart_workdir("attach", start=False)
+        prefix = f"/{bucket}/job/"
+        s3.objects[prefix + "edited"] = b"before"
+        s3.objects[prefix + "unchanged"] = b"unchanged"
+        self.assertEqual(self.start().returncode, 0)
+        pid = next(int(pid) for pid, event, _ in self.read_events() if event == "bind-mounted")
+        os.kill(pid, signal.SIGTERM)
+        self.wait_for(lambda: all(not path.is_socket() for path, _ in self.logs))
+        (root / "edited").write_bytes(b"after!")
+        (root / "new").write_bytes(b"inserted")
+        (root / "status").mkdir()
+        (root / "status/done").write_bytes(b"published")
+        s3.operations.clear()
+        self.events.unlink()
+
+        attach = self.env | {"BUCKETFS_SIDECAR_ATTACH": "1"}
+        s3.failed_puts.add(prefix + "edited")
+        started = self.start(env=attach)
+        failed = self.commit()
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn(("PUT", prefix + "status/done"), s3.operations)
+
+        s3.operations.clear()
+        s3.failed_puts.clear()
+        started = self.start(env=attach)
+        committed = self.commit()
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.assertEqual(self.read_events(), [])
+        self.assertTrue(all(method == "PUT" for method, _ in s3.operations))
+        self.assertEqual({key for _, key in s3.operations}, {
+            prefix + name for name in ("edited", "unchanged", "new", "status/done")
+        })
+        self.assertEqual(s3.operations[-1], ("PUT", prefix + "status/done"))
+        self.assertEqual(s3.objects[prefix + "edited"], b"after!")
+        self.assertEqual(s3.objects[prefix + "new"], b"inserted")
+
+    def test_sidecar_attach_requires_existing_workdir(self):
+        s3 = self.endpoint()
+        bucket = self.bucket("missing-attach")
+        self.write_config((bucket, s3, True))
+        result = self.start(env=self.env | {"BUCKETFS_SIDECAR_ATTACH": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.workdir(bucket).exists())
+        self.assertEqual(s3.operations, [])
+
     def test_multipart_signing_escaped_names_and_endpoint_prefix(self):
         marker = "status/done copy"
         alias = "status/done%20copy"

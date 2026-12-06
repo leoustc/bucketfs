@@ -10,6 +10,31 @@ recovery journal.
 
 For an architectural review of the project, see [Assessment from ChatGPT](ASSESSMENT_FROM_CHATGPT.md).
 
+## HPC on Object Storage (Kubernetes)
+
+[BucketFS Sidecar](sidecar/README.md) brings disposable high-performance
+computing to Kubernetes. It prepares and publishes an S3-backed workdir
+automatically, while the main application uses ordinary local POSIX files.
+
+- **Transparent object storage.** The sidecar handles S3 access; the main
+  application needs no S3 credentials, SDK, or BucketFS commands.
+- **Native local I/O.** Share a disk-backed `emptyDir` workdir, with NVMe
+  performance potential when the node storage is backed by local NVMe.
+  No PVC or FUSE data path is required in the application container.
+- **Automatic data lifecycle.** Sync down before the application starts;
+  sync up after verified graceful Pod shutdown and writer quiescence.
+  Publish the completion marker last.
+- **Container restart resilience.** Reuse the initialized workdir when
+  the application or sidecar restarts within the same Pod.
+- **Disposable infrastructure.** Recover published data from S3 after Pod
+  or node loss and recompute when necessary. Uncommitted data can be lost.
+
+See the [sidecar guide](sidecar/README.md),
+[Kubernetes deployment example](sidecar/example/README.md), and
+[real MicroK8s smoke-test report](sidecar/example/SMOKETEST.md).
+The smoke test verified native NVMe-backed ext4 access, both container
+restart paths, and successful marker-last publication to RustFS.
+
 ## Design Tricks
 
 - **Prepare the local workdir first.** Sync the entire S3 workdir prefix down
@@ -232,8 +257,9 @@ run `sudo apt install "./build/bucketfs_$(dpkg --print-architecture).deb"`.
 The administrator creates the active config.
 
 `make test` exercises the lifecycle with simulated mounts and loopback S3
-endpoints, including incremental sync and signed multipart requests. Real
-FUSE and bind behavior, provider interoperability, and throughput require
-separate validation.
+endpoints, including incremental sync and signed multipart requests. The
+[Kubernetes smoke test](sidecar/example/SMOKETEST.md) additionally verifies
+the sidecar lifecycle against real RustFS on MicroK8s. Broader standalone
+mount, provider interoperability, and performance validation remain open.
 
 See [Architecture](ARCHITECTURE.md) and the [Apache 2.0 license](LICENSE).
