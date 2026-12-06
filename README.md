@@ -10,6 +10,21 @@ recovery journal.
 
 For an architectural review of the project, see [Assessment from ChatGPT](ASSESSMENT_FROM_CHATGPT.md).
 
+## Deployment Models
+
+BucketFS supports two complementary ways to run HPC on object storage:
+
+| | Standalone Linux | Kubernetes |
+| --- | --- | --- |
+| Component | BucketFS | BucketFS Sidecar |
+| Application view | Multi-bucket S3 namespace with native writable workdirs | One native POSIX workdir per sidecar |
+| Local storage | Configurable native scratch filesystem | Disk-backed `emptyDir`, preferably on local NVMe |
+| Lifecycle | Explicit `bucketfs start` and `bucketfs commit` | Automatic preparation and graceful Pod-shutdown publication |
+| Recovery | Start a new disposable execution from S3 | Reuse the workdir on container restart; recover or recompute on Pod loss |
+
+Both models share the same principle: object storage for persistence, native
+local storage for computation, and disposable compute infrastructure.
+
 ## HPC on Object Storage (Kubernetes)
 
 [BucketFS Sidecar](sidecar/README.md) brings disposable high-performance
@@ -32,10 +47,24 @@ automatically, while the main application uses ordinary local POSIX files.
 See the [sidecar guide](sidecar/README.md),
 [Kubernetes deployment example](sidecar/example/README.md), and
 [real MicroK8s smoke-test report](sidecar/example/SMOKETEST.md).
-The smoke test verified native NVMe-backed ext4 access, both container
-restart paths, and successful marker-last publication to RustFS.
+The smoke test on MicroK8s v1.35.6 verified native NVMe-backed ext4 access,
+one application crash/restart, one sidecar crash/restart, preservation of
+local data, and successful marker-last publication to RustFS.
+
+The sidecar targets Linux and Kubernetes 1.33 or later. It exposes the
+prepared native workdir directly to the app, not the surrounding standalone
+FUSE namespace. The example publishes after verified graceful Pod deletion
+and writer quiescence, not on every application process exit. The
+sidecar-owned `.bucketfs-committed` marker confirms data publication, not
+application success. After sidecar reattachment, the next commit uploads
+all eligible files because the in-memory comparison baseline was lost.
+
+**Container-restart resilient. Pod-disposable. S3-persistent.**
 
 ## Design Tricks
+
+The following describes the standalone Linux adapter. The sidecar reuses
+its storage engine with a Kubernetes-specific lifecycle.
 
 - **Prepare the local workdir first.** Sync the entire S3 workdir prefix down
   to a native local directory before mounting, including `lastuploadfile`.
@@ -108,6 +137,9 @@ writable workdir, lazy input retrieval, and deferred uploads that skip
 unchanged files.
 
 ## Quickstart
+
+For standalone Linux, follow the steps below. For Kubernetes, see the
+[sidecar build and configuration guide](sidecar/README.md).
 
 ### 1. Configure
 
@@ -259,7 +291,11 @@ The administrator creates the active config.
 `make test` exercises the lifecycle with simulated mounts and loopback S3
 endpoints, including incremental sync and signed multipart requests. The
 [Kubernetes smoke test](sidecar/example/SMOKETEST.md) additionally verifies
-the sidecar lifecycle against real RustFS on MicroK8s. Broader standalone
-mount, provider interoperability, and performance validation remain open.
+the sidecar lifecycle against real RustFS on MicroK8s. The recorded local
+regression run passed 25 lifecycle tests and 15 sidecar/example tests,
+plus multipart planning and bounded-reader checks. Replacement-Pod recovery,
+normal incremental skipping without a sidecar restart, and registry image
+pulls were not verified in the live smoke test. Broader provider
+interoperability and performance validation remain open.
 
 See [Architecture](ARCHITECTURE.md) and the [Apache 2.0 license](LICENSE).
