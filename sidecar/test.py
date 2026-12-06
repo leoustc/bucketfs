@@ -318,7 +318,7 @@ class BuildTests(unittest.TestCase):
     def test_context_allowlist(self):
         self.assertEqual((HERE / "Dockerfile.dockerignore").read_text().splitlines(), [
             "**", "!VERSION", "!src/", "src/**", "!src/Makefile", "!src/bucketfs.c",
-            "!sidecar/", "sidecar/**", "!sidecar/entrypoint.sh",
+            "!sidecar/", "sidecar/**", "!sidecar/entrypoint.sh", "!sidecar/namespace.sh",
         ])
 
 

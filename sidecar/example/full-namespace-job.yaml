@@ -1,0 +1,187 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bucketfs-job
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bucketfs-job
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bucketfs-job
+subjects:
+  - kind: ServiceAccount
+    name: bucketfs-job
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bucketfs-job
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bucketfs-full-namespace
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  template:
+    spec:
+      serviceAccountName: bucketfs-job
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        kubernetes.io/os: linux
+      initContainers:
+        # Native sidecars stop in reverse order. The observer must outlive
+        # the driver and observe the empty tree before it acknowledges drain.
+        - name: mount-observer
+          image: bucketfs-namespace-candidate:local
+          imagePullPolicy: Never
+          command: [/usr/local/bin/bucketfs-namespace, observe]
+          restartPolicy: Always
+          securityContext: &observerSecurity
+            runAsNonRoot: true
+            runAsUser: 10002
+            runAsGroup: 10002
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          env: &podUid
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - &consumerExport
+              name: export
+              mountPath: /bucketfs
+              mountPropagation: HostToContainer
+              readOnly: true
+            - name: gate
+              mountPath: /run/bucketfs-gate
+        - name: bucketfs
+          image: bucketfs-namespace-candidate:local
+          imagePullPolicy: Never
+          command: [/usr/local/bin/bucketfs-namespace, serve]
+          restartPolicy: Always
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            privileged: true
+          env:
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          startupProbe:
+            exec:
+              command: [/usr/local/bin/bucketfs-namespace, ready]
+            periodSeconds: 2
+            failureThreshold: 150
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+              ephemeral-storage: 256Mi
+            limits:
+              memory: 384Mi
+              ephemeral-storage: 2Gi
+          volumeMounts:
+            - name: export
+              mountPath: /bucketfs
+              mountPropagation: Bidirectional
+            - name: disk
+              mountPath: /data
+            - name: gate
+              mountPath: /run/bucketfs-gate
+            - name: config
+              mountPath: /etc/bucketfs-secret
+              readOnly: true
+            - name: api
+              mountPath: /var/run/secrets/bucketfs
+              readOnly: true
+      containers:
+        - name: app
+          image: debian:bookworm-slim
+          command: [/bin/sh, /launch/namespace.sh, launch, /bin/sh, -ec]
+          args:
+            - |
+              test "$(cat /bucketfs/reference/lazy.txt)" = 'reference input'
+              if (printf x >> /bucketfs/reference/lazy.txt) 2>/dev/null; then exit 1; fi
+              cd /bucketfs/results/attempt
+              test "$(cat input.txt)" = 'staged input'
+              printf '%s\n' 'computed output' > output.txt
+          env: *podUid
+          securityContext:
+            <<: *observerSecurity
+            runAsUser: 10001
+            runAsGroup: 10001
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - *consumerExport
+            - name: gate
+              mountPath: /run/bucketfs-gate
+              readOnly: true
+            - name: launch
+              mountPath: /launch
+              readOnly: true
+      volumes:
+        - name: export
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: disk
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: gate
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: config
+          secret:
+            secretName: bucketfs-full-namespace
+            defaultMode: 0600
+        - name: launch
+          configMap:
+            name: bucketfs-namespace-launcher
+        - name: api
+          projected:
+            defaultMode: 0400
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt

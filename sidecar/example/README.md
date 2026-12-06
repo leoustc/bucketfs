@@ -12,13 +12,19 @@ The example requires a Linux node and container runtime that expose `/dev/fuse` 
 
 See [Kubernetes native sidecars](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/) and the [RustFS container guide](https://docs.rustfs.com/en/installation/container/docker).
 
-The [MicroK8s smoke-test report](SMOKETEST.md) records the test plan, steps, acceptance criteria, observed results, and cleanup. Both containers restarted once without losing their local workdir data, and final publication to RustFS passed. This was a functional smoke test, not a performance benchmark; normal incremental skipping without a sidecar restart was not exercised in that live run.
+The [0.3.1 smoke-test report](SMOKETEST.md) records local and integrated
+checks for the opt-in full-namespace mode. See [known issues](../../BUGS.md)
+before evaluating it.
 
 ## Run the demo
 
 The manifest uses `ghcr.io/leoustc/bucketfs:0.3.0` for Linux amd64 nodes. Run the commands below from the repository root.
 
-If the registry image is unavailable, use the [local build instructions](../README.md) and load the resulting image onto every eligible node. For kind, run `kind load docker-image ghcr.io/leoustc/bucketfs:0.3.0 --name YOUR_KIND_CLUSTER`. The manifest uses `IfNotPresent` so the kubelet can reuse the loaded image. The nodes also need access to the RustFS, AWS CLI, and Debian images in the manifest.
+If the registry image is unavailable, build the image from the 0.3.0 source
+tag and load it onto every eligible node. For kind, run
+`kind load docker-image ghcr.io/leoustc/bucketfs:0.3.0 --name YOUR_KIND_CLUSTER`.
+The manifest uses `IfNotPresent` so the kubelet can reuse the loaded image.
+The nodes also need access to the RustFS, AWS CLI, and Debian images.
 
 Select the context explicitly and create a fresh namespace. Keep this shell for verification so it retains the generated demo credentials.
 
@@ -88,3 +94,34 @@ unset access_key secret_key
 ## Local checks
 
 Run `python3 -B sidecar/example/test.py` from the repository root. It uses PyYAML to check the manifest and checks the embedded shell commands without running them.
+
+## Full-namespace Job example
+
+[full-namespace-job.yaml](full-namespace-job.yaml) exercises the opt-in 0.3.1
+sidecar on Kubernetes 1.33+ Linux in a controlled environment. The template
+uses a local tag. Load the image onto eligible test nodes using the cluster's
+existing image-load mechanism. The separate workdir-only demo stays pinned
+to `0.3.0`.
+
+```sh
+docker pull ghcr.io/leoustc/bucketfs:0.3.1
+docker tag ghcr.io/leoustc/bucketfs:0.3.1 bucketfs-namespace-candidate:local
+docker run --rm --network none --cap-drop ALL --user 65534:65534 \
+  --entrypoint /usr/local/bin/bucketfs bucketfs-namespace-candidate:local --version
+```
+
+For a local build, use the [sidecar build instructions](../README.md#build-and-configure)
+and tag the resulting image as `bucketfs-namespace-candidate:local`.
+
+Use an isolated test namespace whose policy admits the privileged driver. Qualify mount propagation on the target kubelet/CRI first. The app runs as UID/GID 10001 with all capabilities dropped. Its image needs a POSIX shell, `awk`, `flock`, `setsid`, `date` and `stat` for the launcher. The separate observer runs as UID/GID 10002. Only the driver mounts the projected token. The template grants `get` on Pods in the isolated namespace because the Job controller chooses the Pod name.
+
+Prepare two S3 buckets for the synthetic workload. Seed `reference/lazy.txt` with `reference input` and `results/attempt/input.txt` with `staged input`. Choose a fresh writable attempt prefix and adjust the workload path and config together. Provide a mode-0600 INI with `cachepath = /data/cache` in both sections, an empty workdir for `reference`, and `workdir = /results/attempt` plus `lastuploadfile = .bucketfs-committed` for `results`. Use separate endpoint, region, addressing mode and credential values per section as needed. Supply credentials scoped to the test buckets and use TLS for external storage. The candidate reserves this marker name for its own publication and rejects an inherited copy. Other configured marker names retain the usual application-owned behavior.
+
+From an explicitly selected test context and fresh namespace, create the config Secret from that file and the launcher ConfigMap from `sidecar/namespace.sh`. Then check admission with server dry-run and run the Job. Verify `results/attempt/output.txt` and `results/attempt/.bucketfs-committed` independently through S3 after the app exits. Use sidecar and observer logs to check gate admission and teardown. Before deleting test resources, verify the exact Pod's propagated mount tree is clear using an authorized node observer. See [BFS-001](../../BUGS.md#bfs-001--abrupt-daemon-loss-can-leave-node-mounts) for crash-cleanup limits.
+
+```sh
+k create secret generic bucketfs-full-namespace --from-file=config="$private_config"
+k create configmap bucketfs-namespace-launcher --from-file=sidecar/namespace.sh
+k create --dry-run=server -f sidecar/example/full-namespace-job.yaml
+k create -f sidecar/example/full-namespace-job.yaml
+```

@@ -88,7 +88,7 @@ failure suppresses its workdir marker.
 ## Kubernetes sidecar
 
 The [BucketFS Sidecar](sidecar/README.md) adapts the same storage lifecycle
-to a Kubernetes Pod. Its current interface exposes one writable workdir
+to a Kubernetes Pod. The default entrypoint exposes one writable workdir
 directly to the application through a disk-backed `emptyDir`; the app does
 not use the sidecar's FUSE namespace, credentials, or S3 client.
 
@@ -108,8 +108,22 @@ start/commit behavior remains unchanged.
 No PVC or persistent recovery journal is required. A new Pod restores a
 selected published S3 prefix or starts a new computation. Pod or node loss
 can destroy uncommitted local data. See the
-[deployment example](sidecar/example/README.md) and
-[live smoke-test evidence](sidecar/example/SMOKETEST.md).
+[deployment example](sidecar/example/README.md).
+
+The [opt-in full-namespace sidecar](sidecar/README.md#full-namespace-jobs)
+uses the same synchronization engine and phase barriers. It exports read-only
+FUSE mounts and their nested native workdir binds through a Pod-local tmpfs.
+The privileged driver verifies and privatizes the separate disk-backed
+`emptyDir` before exporting any bind. The application launcher verifies the
+generation in its own mount namespace. A read-only mount observer confirms
+propagated teardown before the driver starts sync-up.
+
+The candidate checks current Pod and application state and takes an exclusive
+writer gate before finalization. A lost FUSE generation fences cooperative
+workloads and requires a fresh Pod. The orderly lifecycle passed integrated
+tests. Crash cleanup failed and limits this feature to controlled
+deployments. See the [known issues](BUGS.md) and
+[smoke-test report](sidecar/example/SMOKETEST.md).
 
 ## Boundaries and validation
 
@@ -124,7 +138,6 @@ can destroy uncommitted local data. See the
   confinement uses Linux `openat2`.
 - The isolated tests cover readiness, runtime ownership, incremental sync,
   marker ordering, and signed multipart requests with simulated mounts and
-  loopback HTTP. The live MicroK8s/RustFS smoke test verifies the sidecar
-  lifecycle, native workdir access, container restarts, and publication.
-  Broader standalone kernel mount behavior, provider interoperability,
-  and throughput require separate validation.
+  loopback HTTP. Live synthetic fixtures verify mount feasibility for the
+  full-namespace candidate. End-to-end candidate behavior, broader provider
+  interoperability, and throughput require separate validation.

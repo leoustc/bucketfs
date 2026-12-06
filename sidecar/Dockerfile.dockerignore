@@ -7,3 +7,4 @@ src/**
 !sidecar/
 sidecar/**
 !sidecar/entrypoint.sh
+!sidecar/namespace.sh

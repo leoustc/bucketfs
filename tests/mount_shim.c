@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@ extern int __real_open64(const char *path, int flags, ...);
 extern FILE *__real_fopen64(const char *path, const char *mode);
 extern char *__real_realpath(const char *path, char *resolved);
 extern char *__real___realpath_chk(const char *path, char *resolved, size_t size);
+extern int __real_pthread_join(pthread_t thread, void **result);
 
 static const char *test_config_path(const char *path) {
     if (strcmp(path, "/etc/bucketfs/config")) return path;
@@ -114,22 +116,38 @@ int __wrap_fuse_mount(struct fuse *fuse, const char *path) {
     return 0;
 }
 
-int __wrap_fuse_session_fd(struct fuse_session *session) {
+static fake_mount *session_mount(struct fuse_session *session) {
     for (int i = 0; i < count; i++) {
-        if (mounts[i].fuse && fuse_get_session(mounts[i].fuse) == session) return mounts[i].pipe[0];
+        if (mounts[i].fuse && fuse_get_session(mounts[i].fuse) == session) return &mounts[i];
     }
     abort();
 }
 
+int __wrap_fuse_session_fd(struct fuse_session *session) {
+    return session_mount(session)->pipe[0];
+}
+
 int __wrap_fuse_session_receive_buf(struct fuse_session *session, struct fuse_buf *buf) {
     (void)buf;
+    fake_mount *item = session_mount(session);
+    const char *failure = getenv("BFS_TEST_FAIL_INIT");
+    if (failure && !strcmp(failure, item->path)) {
+        event("fuse-init-failed", item->path);
+        return -EIO;
+    }
     char init;
-    return (int)read(__wrap_fuse_session_fd(session), &init, sizeof(init));
+    return (int)read(item->pipe[0], &init, sizeof(init));
 }
 
 void __wrap_fuse_session_process_buf(struct fuse_session *session, const struct fuse_buf *buf) {
-    (void)session;
     (void)buf;
+    event("fuse-ready", session_mount(session)->path);
+}
+
+int __wrap_pthread_join(pthread_t thread, void **result) {
+    int rc = __real_pthread_join(thread, result);
+    if (rc == 0) event("fuse-worker-joined", "-");
+    return rc;
 }
 
 void __wrap_fuse_unmount(struct fuse *fuse) {
@@ -143,9 +161,10 @@ void __wrap_fuse_unmount(struct fuse *fuse) {
             }
             close(item->pipe[0]);
             close(item->pipe[1]);
-            item->mounted = false;
             item->fuse = NULL;
-            event("fuse-unmounted", item->path);
+            const char *stuck = getenv("BFS_TEST_STUCK_FUSE");
+            item->mounted = stuck && !strcmp(stuck, item->path);
+            event(item->mounted ? "fuse-unmount-stuck" : "fuse-unmounted", item->path);
             return;
         }
     }

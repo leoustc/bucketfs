@@ -15,5 +15,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /build/src/bucketfs /usr/local/bin/bucketfs
 COPY sidecar/entrypoint.sh /usr/local/bin/bucketfs-sidecar
-RUN chmod 0755 /usr/local/bin/bucketfs-sidecar
+COPY sidecar/namespace.sh /usr/local/bin/bucketfs-namespace
+RUN chmod 0755 /usr/local/bin/bucketfs-sidecar /usr/local/bin/bucketfs-namespace
 ENTRYPOINT ["/usr/local/bin/bucketfs-sidecar"]

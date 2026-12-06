@@ -63,3 +63,5 @@ jobs:
         with:
           files: build/*.deb
           fail_on_unmatched_files: true
+          body: |
+            [Release notes](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) · [Known issues](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/BUGS.md)

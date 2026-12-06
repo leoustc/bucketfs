@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1
+
+- Added an opt-in full-namespace Kubernetes sidecar for controlled deployments.
+  Applications can read multiple S3 buckets through lazy read-only FUSE and
+  write to native workdirs on disk-backed `emptyDir`.
+- Verified normal Job and graceful Pod publication, same-Pod app restart,
+  fresh-Pod restore, and marker-last S3 publication in the live candidate run.
+- Documented the confirmed abnormal-loss mount cleanup failure and the
+  limits of this feature's qualification in [BUGS.md](BUGS.md). The default
+  workdir-only entrypoint and standalone CLI remain available.
+
 ## 0.3.0
 
 - Added a reusable Kubernetes BucketFS sidecar image and a RustFS deployment
@@ -11,8 +22,7 @@
   and sidecar-owned marker-last S3 publication.
 - Verified native NVMe-backed ext4 workdir access, one application restart,
   one sidecar restart, data preservation, and final publication in a live
-  MicroK8s/RustFS smoke test with the `0.2.3` development image. See
-  [SMOKETEST.md](sidecar/example/SMOKETEST.md).
+  MicroK8s/RustFS smoke test with the `0.2.3` development image.
 - Added GitHub Actions build and test coverage for the Linux amd64 sidecar
   image and publication to `ghcr.io/leoustc/bucketfs` on main and version tags.
 

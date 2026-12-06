@@ -34,7 +34,7 @@ automatically, while the main application uses ordinary local POSIX files.
 Pull the Linux amd64 sidecar image from GitHub Container Registry.
 
 ```sh
-docker pull ghcr.io/leoustc/bucketfs:0.3.0
+docker pull ghcr.io/leoustc/bucketfs:0.3.1
 ```
 
 - **Transparent object storage.** The sidecar handles S3 access; the main
@@ -52,19 +52,20 @@ docker pull ghcr.io/leoustc/bucketfs:0.3.0
 
 See the [sidecar guide](sidecar/README.md),
 [Kubernetes deployment example](sidecar/example/README.md), and
-[real MicroK8s smoke-test report](sidecar/example/SMOKETEST.md).
-The smoke test with the `0.2.3` development image on MicroK8s v1.35.6 verified
-native NVMe-backed ext4 access, one application crash/restart, one sidecar
-crash/restart, preservation of local data, and marker-last publication to
-RustFS.
+[0.3.1 smoke-test report](sidecar/example/SMOKETEST.md).
 
-The sidecar targets Linux and Kubernetes 1.33 or later. It exposes the
+The default workdir-only entrypoint targets Linux and Kubernetes 1.33 or later. It exposes the
 prepared native workdir directly to the app, not the surrounding standalone
 FUSE namespace. The example publishes after verified graceful Pod deletion
 and writer quiescence, not on every application process exit. The
 sidecar-owned `.bucketfs-committed` marker confirms data publication, not
 application success. After sidecar reattachment, the next commit uploads
 all eligible files because the in-memory comparison baseline was lost.
+
+The opt-in [full-namespace sidecar](sidecar/README.md#full-namespace-jobs)
+adds multi-bucket FUSE access for controlled deployments. Abrupt daemon
+loss can leave mounts on the node. Review the [known issues](BUGS.md)
+before using this early feature.
 
 **Container-restart resilient. Pod-disposable. S3-persistent.**
 
@@ -296,13 +297,10 @@ run `sudo apt install "./build/bucketfs_$(dpkg --print-architecture).deb"`.
 The administrator creates the active config.
 
 `make test` exercises the lifecycle with simulated mounts and loopback S3
-endpoints, including incremental sync and signed multipart requests. The
-[Kubernetes smoke test](sidecar/example/SMOKETEST.md) additionally verifies
-the sidecar lifecycle against real RustFS on MicroK8s. The recorded local
-regression run passed 25 lifecycle tests and 15 sidecar/example tests,
-plus multipart planning and bounded-reader checks. Replacement-Pod recovery,
-normal incremental skipping without a sidecar restart, and registry image
-pulls were not verified in the live smoke test. Broader provider
+endpoints, including incremental sync and signed multipart requests.
+`make test-sidecar` runs the wrapper and Kubernetes example checks.
+The [0.3.1 smoke-test report](sidecar/example/SMOKETEST.md) records local and
+integrated checks, including the crash-cleanup failure. Broader provider
 interoperability and performance validation remain open.
 
 See [Architecture](ARCHITECTURE.md) and the [Apache 2.0 license](LICENSE).

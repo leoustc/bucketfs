@@ -30,6 +30,7 @@ class FakeS3(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), S3Handler)
         self.objects = {}
         self.operations = []
+        self.observe_request = None
         self.failed_puts = set()
         self.failed_gets = set()
         self.invalid_pagination = False
@@ -64,6 +65,11 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(body)
+
+    def record(self, method, key):
+        self.server.operations.append((method, key))
+        if self.server.observe_request is not None:
+            self.server.observe_request(method, key)
 
     def target(self):
         url = urlsplit(self.path)
@@ -110,7 +116,7 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
         if target is None:
             return
         key, query = target
-        self.server.operations.append(("GET", self.path))
+        self.record("GET", self.path)
         if "list-type" in query:
             if self.server.invalid_pagination:
                 self.respond(200, b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
@@ -144,7 +150,7 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
             return
         key, query = target
         body = self.request_body()
-        self.server.operations.append(("PUT", key))
+        self.record("PUT", key)
         number = int(query["partNumber"][0]) if "partNumber" in query else None
         if number is not None:
             self.server.multipart.append(("part", key, number, body))
@@ -405,16 +411,88 @@ class LifecycleTests(unittest.TestCase):
         self.write_config((first, s3, True), (second, s3, True))
         for env, actions in (
             (dict(self.env, BFS_TEST_FAIL_FUSE=f"/{second}"),
-             ["fuse-mounted", "bind-mounted", "fuse-failed", "bind-unmounted", "fuse-unmounted"]),
+             ["fuse-mounted", "fuse-ready", "fuse-failed", "fuse-worker-joined", "fuse-unmounted"]),
+            (dict(self.env, BFS_TEST_FAIL_INIT=f"/{second}"),
+             ["fuse-mounted", "fuse-ready", "fuse-mounted", "fuse-init-failed",
+              "fuse-worker-joined", "fuse-worker-joined", "fuse-unmounted", "fuse-unmounted"]),
             (dict(self.env, BFS_TEST_FAIL_BIND=f"/{second}/job"),
-             ["fuse-mounted", "bind-mounted", "fuse-mounted", "bind-failed",
-              "bind-unmounted", "fuse-unmounted", "fuse-unmounted"]),
+             ["fuse-mounted", "fuse-ready", "fuse-mounted", "fuse-ready", "bind-mounted", "bind-failed",
+              "bind-unmounted", "fuse-worker-joined", "fuse-worker-joined", "fuse-unmounted", "fuse-unmounted"]),
         ):
             with self.subTest(actions=actions):
                 self.events.unlink(missing_ok=True)
                 self.assertNotEqual(self.start(env=env).returncode, 0)
                 self.assertEqual([action for _, action, _ in self.read_events()], actions)
                 self.assertNotEqual(self.commit().returncode, 0)
+        self.assertFalse(any(method == "PUT" for method, _ in s3.operations))
+
+    def test_all_buckets_cross_phase_barriers_before_publication(self):
+        first_s3, second_s3, read_s3 = self.endpoint(), self.endpoint(), self.endpoint()
+        first, second, readonly = (self.bucket(suffix) for suffix in ("first", "second", "readonly"))
+        self.write_config((first, first_s3, True), (second, second_s3, True), (readonly, read_s3, False))
+        requests = []
+
+        def observe(method, key):
+            requests.append((method, key, phase_events()))
+
+        def phase_events():
+            return [(action, path) for _, action, path in self.read_events()]
+
+        for bucket, server, data in ((first, first_s3, b"alpha"), (second, second_s3, b"beta")):
+            server.objects[f"/{bucket}/job/input"] = data
+            server.objects[f"/{bucket}/outside"] = b"must stay lazy"
+            server.observe_request = observe
+        read_s3.objects[f"/{readonly}/outside"] = b"must stay lazy"
+        read_s3.observe_request = observe
+
+        started = self.start()
+        self.assertEqual(started.returncode, 0, started.stderr)
+        startup = [event for bucket in (first, second, readonly)
+                   for event in (("fuse-mounted", f"/{bucket}"), ("fuse-ready", f"/{bucket}"))]
+        startup.extend(("bind-mounted", f"/{bucket}/job") for bucket in (first, second))
+        self.assertEqual(phase_events(), startup)
+        self.assertEqual([key for _, key, _ in requests if key.endswith("/input")],
+                         [f"/{first}/job/input", f"/{second}/job/input"])
+        self.assertTrue(all(method == "GET" and not events for method, _, events in requests))
+        self.assertFalse(any(key.endswith("/outside") for _, key, _ in requests))
+        self.assertEqual(read_s3.operations, [])
+        for bucket, data in ((first, b"alpha"), (second, b"beta")):
+            self.assertEqual((self.workdir(bucket) / "input").read_bytes(), data)
+            self.write_outputs(bucket)
+
+        committed = self.commit()
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        teardown = [("bind-unmounted", f"/{bucket}/job") for bucket in (second, first)]
+        teardown.extend([("fuse-worker-joined", "-")] * 3)
+        teardown.extend(("fuse-unmounted", f"/{bucket}") for bucket in (readonly, second, first))
+        self.assertEqual(phase_events(), startup + teardown)
+        uploads = [(key, events) for method, key, events in requests if method == "PUT"]
+        self.assertEqual([key for key, _ in uploads],
+                         [f"/{bucket}/job/{file}" for bucket in (first, second) for file in ("data", "status/done")])
+        self.assertTrue(all(events == startup + teardown for _, events in uploads))
+
+    def test_late_prefetch_failure_blocks_mounts_and_publication(self):
+        s3 = self.endpoint()
+        first, second = self.bucket("first-ready"), self.bucket("last-broken")
+        self.write_config((first, s3, True), (second, s3, True))
+        for bucket in (first, second):
+            s3.objects[f"/{bucket}/job/input"] = b"seed"
+        s3.failed_gets.add(f"/{second}/job/input")
+        self.assertNotEqual(self.start().returncode, 0)
+        self.assertEqual((self.workdir(first) / "input").read_bytes(), b"seed")
+        self.assertEqual(self.read_events(), [])
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertFalse(any(method == "PUT" for method, _ in s3.operations))
+
+    def test_remaining_fuse_mount_blocks_all_publication(self):
+        s3 = self.endpoint()
+        writable, readonly = self.bucket("writer"), self.bucket("stuck-reader")
+        self.write_config((writable, s3, True), (readonly, s3, False))
+        self.assertEqual(self.start(env={**self.env, "BFS_TEST_STUCK_FUSE": f"/{readonly}"}).returncode, 0)
+        self.write_outputs(writable)
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertIn(("fuse-unmount-stuck", f"/{readonly}"),
+                      [(action, path) for _, action, path in self.read_events()])
         self.assertFalse(any(method == "PUT" for method, _ in s3.operations))
 
     def test_runtime_owner_and_commit_status(self):
@@ -448,8 +526,9 @@ class LifecycleTests(unittest.TestCase):
                 self.assertTrue(data_s3.put_started.wait(timeout=5))
                 self.assertFalse(pending.done())
                 self.assertNotEqual(self.commit().returncode, 0)
-                self.assertEqual([action for _, action, _ in self.read_events()][-3:],
-                                 ["bind-unmounted", "fuse-unmounted", "fuse-unmounted"])
+                self.assertEqual([action for _, action, _ in self.read_events()][-5:],
+                                 ["bind-unmounted", "fuse-worker-joined", "fuse-worker-joined",
+                                  "fuse-unmounted", "fuse-unmounted"])
             finally:
                 data_s3.put_continue.set()
             result = pending.result(timeout=8)
@@ -537,8 +616,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(self.workdir(bucket).exists())
         retired, = self.cache.glob(f".{bucket}.detached-*")
         self.assertEqual((retired / "job" / "data").read_bytes(), b"new data")
-        self.assertEqual([action for _, action, _ in self.read_events()][-3:],
-                         ["bind-busy", "bind-detached", "fuse-unmounted"])
+        self.assertEqual([action for _, action, _ in self.read_events()][-4:],
+                         ["bind-busy", "bind-detached", "fuse-worker-joined", "fuse-unmounted"])
 
     def test_signal_during_upload_suppresses_marker(self):
         s3 = self.endpoint()
@@ -569,8 +648,8 @@ class LifecycleTests(unittest.TestCase):
         self.wait_for(lambda: all(not path.exists() for path, _ in self.logs))
         self.assertNotEqual(self.commit().returncode, 0)
         self.assertFalse(any(method == "PUT" for method, _ in s3.operations))
-        self.assertEqual([action for _, action, _ in self.read_events()][-2:],
-                         ["bind-unmounted", "fuse-unmounted"])
+        self.assertEqual([action for _, action, _ in self.read_events()][-3:],
+                         ["bind-unmounted", "fuse-worker-joined", "fuse-unmounted"])
 
     def multipart_workdir(self, name, *, retries=1, marker="status/done", endpoint_path="",
                           start=True):

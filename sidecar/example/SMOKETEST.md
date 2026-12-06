@@ -1,393 +1,238 @@
-# BucketFS MicroK8s smoke test
+# BucketFS 0.3.1 candidate smoke-test report
 
-The live run on 2026-12-06 passed on MicroK8s with Kubernetes `v1.35.6`. It exercised same-Pod container recovery and publication to RustFS during graceful Pod deletion. The [example manifest](k8s.yaml) was the base for a temporary test overlay. The commands below are for reproduction. The evidence section records observations from the completed run.
+**Status: the full-namespace sidecar is an early feature for controlled
+deployments.** The live candidate passed ordinary Job completion, graceful
+Pod deletion, application restart, and fresh-Pod restore. Crash cleanup
+failed and remains open under [BFS-001](../../BUGS.md). The earlier synthetic
+FUSE fixture remains separate evidence for mount feasibility.
 
-## Plan and topology
+## Candidate and environments
 
-1. Admit the runtime Pod, start RustFS, and seed `workspace/jobs/<pod UID>/input.txt`.
-2. Hold the sidecar before initialization. Confirm that its startup probe blocks the app, then release it and check the workdir, input, and output.
-3. Edit the output and add a file. Crash the app once, then crash the sidecar once while the app is running. Check the same Pod UID, restart counts and exit codes, local bytes, and remote contents after each restart.
-4. Gracefully delete the runtime Pod while RustFS stays running. Read the committed bytes over S3 and check the order of successful PUTs. Remove the disposable resources after verification.
+| Item | Recorded evidence |
+| --- | --- |
+| Source | Development changes based on commit `65b52d794084a037994d64f5e855826a287c0ba3` |
+| Integrated build | Linux amd64, image ID `sha256:ce772ab8e6851ebf6f808dcc1752dfe5a5aca99a76b714031061f5291fdc1121`; deployed driver reported `0.3.0` during candidate testing |
+| Local release rebuild | Linux amd64, image ID `sha256:c294093ef4ba406845878b763b345124cc8849202bd6d3efa6c6322bf6d42534`; image and Debian binary reported `0.3.1` |
+| Local tools | Docker 29.1.3, Debian Bookworm image, simulated mounts, loopback fake S3, and a rootless mount-namespace probe |
+| Live feasibility environment | MicroK8s v1.35.6 and containerd 2.1.6, using real FUSE with synthetic payloads |
+| Integrated environment | MicroK8s v1.35.6, containerd 2.1.6, and disposable RustFS 1.0.7 |
 
-One isolated namespace contained a RustFS Pod and Service, the runtime Pod with a seed init container, native BucketFS sidecar and app, and a temporary S3 request trace proxy. A separate AWS CLI observer read RustFS directly. The app saw only its native `/workdir` and read-only writer gate. RustFS data and the shared runtime scratch used disk-backed `emptyDir` volumes. The test service account could read only the runtime Pod. A test-only init container unpacked the built sidecar filesystem into a separate `emptyDir`.
+Direct image import was unavailable. The test mounted the executable and
+launcher extracted from the recorded candidate image read-only over a
+released runtime base. Their SHA-256 hashes matched the local artifacts.
+The driver, observer, and app ran in their own mount namespaces. Running
+the entire candidate OCI image on the node remains unverified.
 
-## Prerequisites
+The release kept the tested runtime sources, launchers, container recipe,
+and deployment manifests. Rebuilding those sources with the original
+`0.3.0` version reproduced the live driver binary byte-for-byte. The
+`0.3.1` rebuild was verified locally. The retained crash-test mounts made
+the test environment unsuitable for another live regression.
 
-- An authorized Linux Kubernetes 1.33+ test cluster that admits native sidecars and the example's privileged sidecar, exposes `/dev/fuse`, and allows FUSE and bind mounts. The test needs namespace creation and deletion, namespaced object creation, `pods/exec`, `pods/log`, and `pods/portforward`.
-- Docker, `kubectl`, AWS CLI, OpenSSL, `jq`, Python 3 with PyYAML, and standard shell tools. The overlay used Debian for the artifact loader and as the sidecar container base, in addition to the images in the example. Allow time for image pulls and use test-only storage and credentials.
+## Ordered lifecycle
 
-## Reproduce
+The candidate downloads all configured workdirs before starting FUSE. All
+read-only bucket mounts become ready before any native writable workdir is
+bound. The app launcher checks the propagated mounts in its own namespace
+before starting the workload. During compute, FUSE can fetch input on demand,
+and workdir I/O goes directly to the native filesystem.
 
-Run from the repository root. Use an explicitly authorized context. Keep the temporary files and credentials private.
+On finalization, the driver verifies that writers have stopped and seals the
+writer gate. It removes native binds in reverse order, stops and joins the
+FUSE workers, and strictly removes the FUSE mounts. The mount observer must
+confirm propagated cleanup before the driver starts direct S3 sync-up.
+Each workdir's configured marker is uploaded separately and last after its
+required transfers succeed. A fresh marker records data publication. Check
+the application result separately.
 
-### Prepare the namespace and artifact
+## Integrated observations
 
-```bash
-set -euo pipefail
-umask 077
-context=YOUR_AUTHORIZED_TEST_CONTEXT
-ns="bucketfs-smoke-$(openssl rand -hex 5)"
-work=$(mktemp -d)
-tag="bucketfs-sidecar:$ns"
-k() { kubectl --context "$context" --namespace "$ns" --request-timeout=15s "$@"; }
-n() { kubectl --context "$context" --namespace default --request-timeout=15s "$@"; }
+The app saw three read-only FUSE buckets and two writable native ext4
+workdirs on disk-backed `emptyDir`. Driver, observer, app, and read-only
+node observations confirmed the shared export and private backing mount.
+The app and driver saw the same device and inode for the native workdir.
+The app ran without capabilities, the FUSE device, the driver configuration,
+or its API token. A write outside the workdir was rejected. Two reads of
+the same lazy object generated one S3 content GET, with none before first
+access.
 
-k version
-n auth can-i create namespaces
-n auth can-i delete namespaces
-n create namespace "$ns"
-namespace_uid=$(n get namespace "$ns" -o jsonpath='{.metadata.uid}')
-printf '%s' "$(openssl rand -hex 12)" > "$work/access-key"
-printf '%s' "$(openssl rand -hex 24)" > "$work/secret-key"
-k create secret generic bucketfs-demo-s3 \
-  --from-file=access-key="$work/access-key" --from-file=secret-key="$work/secret-key"
+Independent request timestamps and mount events showed that all workdir
+downloads finished before any FUSE readiness event, all three FUSE sessions
+were ready before either native bind, and no S3 writes occurred while the
+app was computing. Both native binds disappeared in reverse order before
+FUSE teardown. The mount observer confirmed an empty export before the
+first S3 write. The same order held during normal Job completion and
+graceful deletion of a non-Job Pod.
 
-# Stage only the Dockerfile inputs, including when using the legacy builder.
-mkdir -p "$work/context/src" "$work/context/sidecar"
-cp VERSION "$work/context/"
-cp src/Makefile src/bucketfs.c "$work/context/src/"
-cp sidecar/Dockerfile sidecar/entrypoint.sh "$work/context/sidecar/"
-cp sidecar/Dockerfile.dockerignore "$work/context/.dockerignore"
-docker build -f "$work/context/sidecar/Dockerfile" -t "$tag" "$work/context"
-docker image inspect --format '{{.Id}}' "$tag" | tee "$work/image-id"
-cid=$(docker create --network none "$tag")
-docker export "$cid" | gzip -1 > "$work/rootfs.tar.gz"
-docker rm "$cid"
-sha256sum "$work/rootfs.tar.gz" | cut -d ' ' -f1 > "$work/rootfs.sha256"
-```
+The S3 observer compared output and marker bytes for both writable prefixes.
+The trace showed a same-size edit uploaded, unchanged inputs skipped, and
+the 65 MiB output sent as two multipart parts. The retrieved multipart
+object's SHA-256 matched the workload's file. Both markers contained
+`bucketfs sync complete` followed by a newline, and each was the final
+successful write for its prefix.
 
-### Prepare the test-only overlay and start the Pods
+The first graceful deletion attempts refused publication while the API
+still showed the app running. The API published terminal status after the
+sidecars exited. The revised driver verifies that the deleting Pod uses
+the launcher and shares its writer gate before using the exclusive lock
+as quiescence evidence. Ordinary Jobs still require successful terminal
+status. The final run verified publication after graceful deletion.
 
-The commands below render a temporary overlay from [k8s.yaml](k8s.yaml). It keeps the app, seed, service account, and native sidecar settings from the example. It caps scratch and RustFS at `256Mi` each, the image volume at `384Mi`, and Pod lifetime at 1,200 seconds. The runtime Pod gets a 120-second termination grace period.
+The `OnFailure` app exited with code 23 and restarted once in the same
+Pod. It checked the preserved native bytes before resuming. The sidecar
+did not restart, and no output was published during the restart. A fresh
+Pod restored selected bytes from the verified completed prefix, used a
+fresh marker, and published its results.
 
-The loader and native sidecar both mount the exported image at `/image`. The loader waits for `/image/.loaded`. Save the following script locally as `$work/runner.sh`. Its temporary mounts stay inside the test sidecar's mount namespace.
+An unsuccessful app exit and an API permission failure produced no S3
+writes. When the fixture rejected both workdirs' output PUTs, an earlier
+data PUT could remain, and neither workdir published a marker. Interrupting
+the sidecar while the app was active stopped the workload, blocked
+publication, and left the node export clear. The affected Job stayed in
+progress during the 55-second observation while the sidecar restarted
+and refused to remount. The test Job was removed after the node check.
 
-```sh
-i=0
-until test -f /image/.allow-start; do i=$((i + 1)); test "$i" -lt 120; sleep 1; done
-mount -t tmpfs -o size=8m tmpfs /image/run
-mount -t tmpfs -o size=8m tmpfs /image/tmp
-mkdir -p /image/run/secrets/bucketfs /image/var/lib/bucketfs/cache
-mount --bind /proc /image/proc
-mount --bind /dev /image/dev
-mount --bind /var/lib/bucketfs/cache /image/var/lib/bucketfs/cache
-mount --bind /var/run/secrets/bucketfs /image/run/secrets/bucketfs
-cp /etc/resolv.conf /image/etc/resolv.conf
-cp /etc/hosts /image/etc/hosts
-chroot /image /usr/local/bin/bucketfs-sidecar &
-child=$!
-printf '%s\n' "$child" > /run/bucketfs-test.pid
-stop() {
-  trap '' TERM INT
-  kill -TERM "$child" 2>/dev/null || :
-  status=0
-  wait "$child" || status=$?
-  exit "$status"
-}
-trap stop TERM INT
-wait "$child"
-```
+A daemon-only `SIGKILL` stopped the app with exit code 1. The S3 trace
+showed one initial prefetch, no re-download, and no publication. Node
+observers still saw two native bind mounts and three FUSE mounts in the
+failed Pod's export tree. The test stopped with that Pod, its Job, and
+the isolated namespace retained. No mounts were forced or detached.
+Recovery requires clean mounts and a fresh Pod. This run did not verify
+recovery of open FUSE handles.
 
-For ordering evidence, save the following synthetic-test proxy as `$work/proxy.py`. It preserves the `Host`, request target, signing headers, and body. Its log records method, path, and status without headers or query strings. Use it only with small smoke-test objects. The seed and observer access RustFS directly.
+A follow-up checked the retained mount generation against the Pod, consumer,
+node, and kubelet records. With the app stopped and the writer gate held
+exclusively, a bounded helper in the same Pod attempted ordinary unmount of
+the first native bind in reverse order. The kernel returned `ENOTCONN`
+while resolving the path through the disconnected FUSE parent. All five
+mounts remained, and the test resources were retained. A separate local
+mount-namespace probe found that holding an open descriptor to the target
+also blocked ordinary unmount with `EBUSY`. Runtime code was unchanged,
+and no new live regression ran after this cleanup gate failed. The
+temporary helper exited, and the independent S3 trace showed no
+re-download or publication for the retained attempt.
+The Job eventually reached `Failed` at its active deadline. The five
+mounts still appeared in both node views, and the two native bind roots
+were marked deleted. Job termination did not clear the export tree.
 
-```python
-from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from time import time_ns
-from urllib.parse import urlsplit
+## Earlier feasibility and local results
 
+In the live fixture run, an unprivileged app read two distinct FUSE payloads
+and could not write to the read-only trees. The fixture recorded no payload
+reads before readiness and recorded callbacks during the app's first reads.
+The app wrote through a nested native ext4 bind, and the driver read the
+same bytes from its backing directory. The first attempt found that the
+disk volume's default propagation was shared. The retest verified the
+exact Pod-owned disk mount, made it private in the driver namespace, and
+confirmed that it stayed private after the bind. Driver, app, and node
+observations showed the native bind disappearing while both FUSE mounts
+were still present, followed by removal of both FUSE mounts.
 
-class Proxy(BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
+The local lifecycle suite ran 28 tests, plus the multipart planner,
+bounded-reader, and shared-mount guard checks. A loopback S3 trace showed
+workdir downloads finishing before the first simulated mount. It recorded
+no content GET for objects outside the workdirs during startup and no PUT
+before teardown. Each writable prefix's data PUT preceded its marker PUT.
+The suite also checked incremental skips, multipart behavior, and
+publication suppression on unsafe teardown or a required upload failure.
 
-    def log_message(self, *args):
-        pass
-
-    def forward(self):
-        size = int(self.headers.get('Content-Length', '0'))
-        if size > 1024 * 1024 or self.headers.get('Transfer-Encoding'):
-            self.send_error(413)
-            return
-        headers = {key: value for key, value in self.headers.items()
-                   if key.lower() not in ('connection', 'expect', 'transfer-encoding')}
-        body = self.rfile.read(size) if size else None
-        connection = HTTPConnection('rustfs', 9000, timeout=10)
-        try:
-            connection.request(self.command, self.path, body, headers)
-            response = connection.getresponse()
-            data = response.read()
-            print(time_ns(), self.command, urlsplit(self.path).path, response.status, flush=True)
-            self.send_response_only(response.status)
-            for key, value in response.getheaders():
-                if key.lower() not in ('connection', 'transfer-encoding', 'content-length'):
-                    self.send_header(key, value)
-            length = response.getheader('Content-Length', '0') if self.command == 'HEAD' else len(data)
-            self.send_header('Content-Length', str(length))
-            self.end_headers()
-            if self.command != 'HEAD':
-                self.wfile.write(data)
-        finally:
-            connection.close()
-
-    do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = forward
-
-
-ThreadingHTTPServer(('0.0.0.0', 9000), Proxy).serve_forever()
-```
-
-```bash
-python3 - "$work" <<'PY'
-from pathlib import Path
-import sys
-import yaml
-
-work = Path(sys.argv[1])
-docs = list(yaml.safe_load_all(Path('sidecar/example/k8s.yaml').read_text()))
-rustfs, runtime = docs[0], docs[-1]
-for obj in (rustfs, runtime):
-    spec = obj['spec']
-    spec['activeDeadlineSeconds'] = 1200
-    for volume in spec['volumes']:
-        if 'emptyDir' in volume:
-            volume['emptyDir']['sizeLimit'] = '256Mi'
-runtime['spec']['terminationGracePeriodSeconds'] = 120
-runtime['spec']['volumes'].append({'name': 'image', 'emptyDir': {'sizeLimit': '384Mi'}})
-seed, sidecar = runtime['spec']['initContainers']
-image_mount = {'name': 'image', 'mountPath': '/image'}
-loader = {
-    'name': 'image-loader', 'image': 'debian:bookworm-slim',
-    'command': ['/bin/sh', '-ec', 'n=0; until test -f /image/.loaded; do n=$((n+1)); test "$n" -lt 180; sleep 2; done'],
-    'volumeMounts': [image_mount], 'securityContext': {'allowPrivilegeEscalation': False},
-}
-runtime['spec']['initContainers'].insert(0, loader)
-sidecar['image'] = 'debian:bookworm-slim'
-sidecar['volumeMounts'].append(dict(image_mount))
-sidecar['startupProbe']['exec']['command'][-1] = '/image/run/bucketfs/ready'
-sidecar['command'] = ['/bin/sh', '-ec', (work / 'runner.sh').read_text()]
-next(e for e in sidecar['env'] if e['name'] == 'BUCKETFS_ENDPOINT')['value'] = 'http://s3-trace:9000'
-for container in [loader, seed, sidecar, *runtime['spec']['containers']]:
-    container['resources'] = {'requests': {'cpu': '25m', 'memory': '32Mi'},
-                              'limits': {'cpu': '1', 'memory': '256Mi'}}
-rustfs['spec']['containers'][0]['resources'] = {
-    'requests': {'cpu': '100m', 'memory': '128Mi'}, 'limits': {'cpu': '1', 'memory': '1Gi'},
-}
-(work / 'objects.yaml').write_text(yaml.safe_dump_all(docs[:-1], sort_keys=False))
-(work / 'runtime.yaml').write_text(yaml.safe_dump(runtime, sort_keys=False))
-PY
-cat > "$work/trace.yaml" <<'YAML'
-apiVersion: v1
-kind: Pod
-metadata:
-  name: s3-trace
-  labels: {app: s3-trace}
-spec:
-  automountServiceAccountToken: false
-  activeDeadlineSeconds: 1200
-  restartPolicy: Never
-  securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001}
-  containers:
-    - name: proxy
-      image: python:3.12-slim
-      command: [python3, -B, -u, /trace/proxy.py]
-      ports: [{name: http, containerPort: 9000}]
-      readinessProbe: {tcpSocket: {port: http}}
-      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-      resources:
-        requests: {cpu: 25m, memory: 32Mi}
-        limits: {cpu: 500m, memory: 128Mi}
-      volumeMounts: [{name: trace, mountPath: /trace, readOnly: true}]
-  volumes: [{name: trace, configMap: {name: s3-trace}}]
----
-apiVersion: v1
-kind: Service
-metadata: {name: s3-trace}
-spec:
-  selector: {app: s3-trace}
-  ports: [{port: 9000, targetPort: http}]
-YAML
-k create configmap s3-trace --from-file=proxy.py="$work/proxy.py"
-k create --dry-run=server -f "$work/objects.yaml"
-k create -f "$work/objects.yaml"
-k create -f "$work/trace.yaml"
-kubectl --context "$context" -n "$ns" wait --for=condition=Ready pod/rustfs pod/s3-trace --timeout=150s
-k create --dry-run=server -f "$work/runtime.yaml"
-k create -f "$work/runtime.yaml"
-kubectl --context "$context" -n "$ns" wait --timeout=120s \
-  --for=jsonpath='{.status.initContainerStatuses[?(@.name=="image-loader")].state.running.startedAt}' \
-  pod/bucketfs-demo
-timeout 150s kubectl --context "$context" -n "$ns" exec -i bucketfs-demo -c image-loader -- sh -ec '
-  cat > /image/.artifact.tar.gz
-  printf "%s  /image/.artifact.tar.gz\n" "$1" | sha256sum -c -
-  tar -xzf /image/.artifact.tar.gz --no-same-owner -C /image
-  rm /image/.artifact.tar.gz
-  test -x /image/usr/local/bin/bucketfs
-  test -x /image/usr/local/bin/bucketfs-sidecar
-  : >/image/.loaded
-' image-loader "$(cat "$work/rootfs.sha256")" < "$work/rootfs.tar.gz"
-```
-
-### Check startup, crash both containers, and verify publication
-
-While the sidecar is running and its startup gate is held, record its `.started` value and the app's waiting state. Then release the gate and record both start times. The startup-probe state is distinct from the sidecar process start time.
-
-```bash
-kubectl --context "$context" -n "$ns" wait --timeout=120s \
-  --for=jsonpath='{.status.initContainerStatuses[?(@.name=="bucketfs")].state.running.startedAt}' \
-  pod/bucketfs-demo
-gate=$(k get pod bucketfs-demo -o jsonpath='{.status.initContainerStatuses[?(@.name=="bucketfs")].started}:{.status.containerStatuses[?(@.name=="app")].state.waiting.reason}')
-printf '%s\n' "$gate"
-test "$gate" = 'false:PodInitializing'
-k exec bucketfs-demo -c bucketfs -- sh -ec '
-  test -c /dev/fuse; test ! -e /image/run/bucketfs/ready; : >/image/.allow-start
-'
-kubectl --context "$context" -n "$ns" wait --for=condition=Ready pod/bucketfs-demo --timeout=90s
-k get pod bucketfs-demo -o jsonpath='{.status.initContainerStatuses[?(@.name=="bucketfs")].state.running.startedAt}{"\n"}{.status.containerStatuses[?(@.name=="app")].state.running.startedAt}{"\n"}'
-pod_uid=$(k get pod bucketfs-demo -o jsonpath='{.metadata.uid}')
-prefix="jobs/$pod_uid"
-k exec bucketfs-demo -c app -- sh -ec '
-  test -z "${AWS_ACCESS_KEY_ID+x}${AWS_SECRET_ACCESS_KEY+x}"
-  if command -v bucketfs >/dev/null; then exit 1; fi
-  grep " /workdir " /proc/self/mountinfo
-  cat /workdir/input.txt /workdir/output.txt
-'
-```
-
-Keep an independent observer connected before, during, and after the restart checks. In another terminal with the same test context and namespace variables, use `kubectl --context "$context" -n "$ns" port-forward --address 127.0.0.1 service/rustfs 19000:9000`. Back in the test shell:
-
-```bash
-unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
-s3() {
-  AWS_ACCESS_KEY_ID="$(cat "$work/access-key")" AWS_SECRET_ACCESS_KEY="$(cat "$work/secret-key")" \
-    AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_MAX_ATTEMPTS=1 AWS_PAGER= \
-    AWS_RESPONSE_CHECKSUM_VALIDATION=when_required \
-    aws --region us-east-1 --cli-connect-timeout 3 --cli-read-timeout 5 \
-      --endpoint-url http://127.0.0.1:19000 s3api "$@"
-}
-list_keys() {
-  s3 list-objects-v2 --bucket workspace --prefix "$prefix/" \
-    --query 'sort(Contents[].Key)' --output text
-}
-assert_seed_only() { test "$(list_keys)" = "$prefix/input.txt"; }
-assert_seed_only
-s3 get-object --bucket workspace --key "$prefix/input.txt" "$work/input.before" >/dev/null
-printf 'seeded input\n' | cmp - "$work/input.before"
-printf 'edited output before restart\n' > "$work/expected-output"
-printf 'new file created by active application container\n' > "$work/expected-added"
-k exec -i bucketfs-demo -c app -- sh -ec 'cat > /workdir/output.txt' < "$work/expected-output"
-k exec -i bucketfs-demo -c app -- sh -ec 'cat > /workdir/added.txt' < "$work/expected-added"
-k logs s3-trace -c proxy > "$work/trace.before"
-test -s "$work/trace.before"
-if grep -q ' PUT ' "$work/trace.before"; then exit 1; fi
-
-# Kill only the writer child of PID 1 in the test app container.
-k exec bucketfs-demo -c app -- sh -ec 'set -- $(cat /proc/1/task/1/children); test "$#" = 1; kill -KILL "$1"'
-kubectl --context "$context" -n "$ns" wait --timeout=90s \
-  --for=jsonpath='{.status.containerStatuses[?(@.name=="app")].restartCount}'=1 pod/bucketfs-demo
-kubectl --context "$context" -n "$ns" wait --timeout=90s --for=condition=Ready pod/bucketfs-demo
-check_bytes() {
-  test "$(k get pod bucketfs-demo -o jsonpath='{.metadata.uid}')" = "$pod_uid"
-  k exec bucketfs-demo -c app -- cat /workdir/input.txt | cmp - "$work/input.before"
-  k exec bucketfs-demo -c app -- cat /workdir/output.txt | cmp - "$work/expected-output"
-  k exec bucketfs-demo -c app -- cat /workdir/added.txt | cmp - "$work/expected-added"
-  assert_seed_only
-}
-check_bytes
-
-# Kill only the test wrapper child. Its launcher exits and kubelet restarts the sidecar.
-k exec bucketfs-demo -c bucketfs -- sh -ec 'kill -KILL "$(cat /run/bucketfs-test.pid)"'
-kubectl --context "$context" -n "$ns" wait --timeout=90s \
-  --for=jsonpath='{.status.initContainerStatuses[?(@.name=="bucketfs")].restartCount}'=1 pod/bucketfs-demo
-kubectl --context "$context" -n "$ns" wait --timeout=90s \
-  --for=jsonpath='{.status.initContainerStatuses[?(@.name=="bucketfs")].started}'=true pod/bucketfs-demo
-check_bytes
-k logs s3-trace -c proxy > "$work/trace.after"
-cmp "$work/trace.before" "$work/trace.after"
-k get pod bucketfs-demo -o json | jq '
-  [.status.initContainerStatuses[], .status.containerStatuses[]]
-  | map(select(.name == "app" or .name == "bucketfs")
-    | {name, restartCount, exitCode: .lastState.terminated.exitCode})'
-
-# Leave RustFS and the observer running. Gracefully delete just the runtime Pod.
-k delete pod bucketfs-demo --wait=false
-published=0
-for i in $(seq 1 42); do
-  if s3 get-object --bucket workspace --key "$prefix/.bucketfs-committed" "$work/marker" >/dev/null 2>&1; then
-    published=1; break
-  fi
-  sleep 1
-done
-test "$published" = 1
-for f in input.txt output.txt added.txt; do
-  s3 get-object --bucket workspace --key "$prefix/$f" "$work/remote-$f" >/dev/null
-done
-cmp "$work/input.before" "$work/remote-input.txt"
-cmp "$work/expected-output" "$work/remote-output.txt"
-cmp "$work/expected-added" "$work/remote-added.txt"
-printf 'bucketfs sync complete\n' | cmp - "$work/marker"
-kubectl --context "$context" -n "$ns" wait --for=delete pod/bucketfs-demo --timeout=100s
-k logs s3-trace -c proxy | awk '$2 == "PUT" || $2 == "DELETE"'
-```
-
-Check that the three successful data PUTs precede the marker PUT and that no DELETE was sent to RustFS. Stop the observer port-forward with Ctrl-C, then clean up the owned resources.
-
-```bash
-test "$(n get namespace "$ns" -o jsonpath='{.metadata.uid}')" = "$namespace_uid"
-n delete namespace "$ns" --wait=false
-kubectl --context "$context" -n default wait --for=delete "namespace/$ns" --timeout=120s
-test -z "$(n get namespace "$ns" --ignore-not-found -o name)"
-docker image rm "$tag"
-if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
-rm -rf -- "$work"
-```
-
-## Observed evidence
-
-The image ID was `sha256:a0cb245d5588f98be374e055d02434863bdd941001f43caeb167db3f1643b8a9`. The run exported the image filesystem, streamed it through the Kubernetes API, checked SHA-256 in the loader, and started the built sidecar via `chroot`. This verified execution of the built artifact. A standard registry pull of this sidecar image was outside the run.
-
-The loader printed `/image/.artifact.tar.gz: OK`. Before release, the sidecar reported `started: false` and the app was waiting with reason `PodInitializing`. After release, the app read `seeded input` and produced `SEEDED INPUT`. The mount info identified the kubelet `emptyDir` as ext4 on `/dev/nvme0n1p2`. The separately observed `statfs` string was `ext2/ext3`.
-
-After each crash, Kubernetes reported a restart count of `1` and a previous exit code of `137` for the targeted container. Both restarts used the original Pod UID. Byte comparisons succeeded after each crash, and the proxy log was unchanged across the restarts. The independent observer saw only the seed object while the writer was active.
-
-The live trace recorded the following successful PUTs after graceful deletion. The paths below retain only the names printed by the verifier.
-
-```text
-2026-12-06T07:47:08.281+00:00 PUT input.txt 200
-2026-12-06T07:47:08.312+00:00 PUT added.txt 200
-2026-12-06T07:47:08.330+00:00 PUT output.txt 200
-2026-12-06T07:47:08.356+00:00 PUT .bucketfs-committed 200
-App finished at 2026-12-06T07:47:08Z
-```
-
-The sidecar logged `BucketFS commit succeeded`. The observer compared the remote seed, edited output and added file byte-for-byte, and confirmed the marker was `bucketfs sync complete` plus one newline.
+The sidecar suite passed 29 tests (13 wrapper, 2 example, and 14 candidate).
+Fixtures exercised successful Job status, graceful deletion, active writers,
+API and commit failure, lost readiness, and refusal to remount a lost
+generation. The candidate requires a fresh Pod after FUSE generation loss.
+Recovery into that Pod uses a selected previously published S3 state.
 
 ## Acceptance matrix
 
-| Check | Acceptance criterion | Result |
+| Check | Result | Evidence |
 | --- | --- | --- |
-| Admission and seed | Privileged native sidecar admitted, `/dev/fuse` available, RustFS ready, seed bytes match. | PASS |
-| Startup gate | App waits before sidecar readiness, then reads the seed and writes expected output through a native workdir with no S3 credentials or BucketFS CLI. | PASS |
-| App restart | Exactly one crash restart with exit `137`, same Pod UID, and identical local bytes. | PASS |
-| Sidecar restart | Exactly one crash restart with exit `137` while the app stays active, same Pod UID, identical local bytes, and zero additional S3 requests during reattach. | PASS |
-| No premature publication | The S3 prefix contains only the seed while the writer is active, including after both crashes. | PASS |
-| Graceful commit | The app exits, S3 has the expected data bytes, and the marker is the final successful PUT with the expected contents. | PASS |
-| Ordinary incremental skip | An unchanged file has no PUT when a commit has the original in-memory baseline and the sidecar has not restarted. | NOT VERIFIED |
-| Replacement-Pod recovery | A fresh Pod restores an earlier published prefix after Pod or node loss. | NOT VERIFIED |
-| Registry image pull | Kubernetes pulls the built sidecar image from a registry. | NOT VERIFIED |
+| Disk mount isolation | **FAIL** on initial live fixture, **PASS** on retest | The initial mount was shared. The verified private mount stayed private through bind creation |
+| Read-only FUSE, native workdir, and propagation | **PASS** for the live fixture | First-read callbacks, rejected writes, native file bytes, and matching mount observations |
+| Ordered teardown and fixture cleanup | **PASS** for the live fixture | Native bind removed before FUSE. Node checks found no residual fixture mounts after cleanup |
+| Candidate phase order and marker-last | **PASS** locally | Simulated mount events and loopback S3 request order across multiple buckets |
+| Candidate Job, failure, and recovery guards | **PASS** locally | Status, fencing, readiness loss, and teardown failure fixtures |
+| Release build and regressions | **PASS** locally | 28 lifecycle tests plus helper checks, 29 sidecar/example tests, and 0.3.1 Debian package and image version checks |
+| Integrated FUSE, native access, and propagation | **PASS** | Private disk mount, three FUSE trees, two native binds, unprivileged app, and one content GET for two lazy reads |
+| Normal Job and graceful Pod deletion | **PASS** on final candidate | Independent mount, S3 order, and output checks passed. Initial graceful deletion failed closed |
+| Incremental and multipart publication | **PASS** | Same-size edit uploaded, unchanged inputs skipped, independent 65 MiB output hash matched, and markers were last |
+| App restart and fresh-Pod restore | **PASS** | One restart preserved same-Pod bytes. A fresh Pod restored selected published bytes and produced a fresh marker |
+| Failed app, API access, and output upload | **PASS** for publication fencing | App and API failures issued no writes. Rejected output PUTs withheld both markers |
+| Sidecar interruption | **PASS** for fencing and mount cleanup | App exited, no writes or markers were observed, and the node export was clear |
+| Automatic Job termination after sidecar interruption | **FAIL** within the observed window | The Job remained active for 55 seconds while the driver refused to restart the lost generation |
+| Abrupt daemon loss | **PASS** for publication fencing | Workload stopped, and no re-download, writes, or markers were observed |
+| Abrupt daemon-loss cleanup | **FAIL** | Ordinary native-first unmount returned `ENOTCONN` through the dead FUSE parent. All five child mounts and the test namespace were retained |
+| Abrupt sidecar process kill and busy-mount injection | **NOT VERIFIED** live | The sidecar case used a handled interrupt. The simulated suite covers busy mounts |
+| Full candidate OCI image on the node | **NOT VERIFIED** | The node ran checksum-verified candidate artifacts with the released runtime dependencies |
 
-The live scenario exercised commit after reattach. That path has lost its in-memory comparison baseline and uploads all eligible files, including unchanged `input.txt`. The ordinary unchanged-file skip was covered by the local lifecycle suite.
+The local rootless probe verified reverse cleanup using read-only tmpfs
+stand-ins and a native ext4 bind. Both synthetic fixture attempts were
+removed and checked for residual mounts.
+For the integrated run, all completed attempts except the daemon-loss
+case passed their post-removal node checks. The retained namespace
+contained no PVCs.
 
-## Regression and cleanup
+## Reproduce the local checks
 
-The recorded local regression commands were `make test` in an isolated source copy, `python3 -B sidecar/test.py`, and `python3 -B sidecar/example/test.py`. Shell syntax and `git diff --check` also passed. The local suite used loopback fake S3 and simulated mounts.
+From the repository root, run the following. Use a disposable output
+directory for the package. The recorded Docker build used a temporary
+context populated from the source allowlist because Buildx was unavailable.
+The [sidecar guide](../README.md#build-and-configure) has the standard build
+command.
 
-```text
-Multipart planner and bounded range reader passed
-Ran 25 tests in 63.114s
-OK
-Ran 13 tests in 0.535s
-OK
-Ran 2 tests in 0.023s
-OK
+```sh
+make test test-sidecar
+make build OUT_DIR="$(mktemp -d)"
+docker run --rm --network none --cap-drop ALL \
+  --security-opt no-new-privileges --user 65534:65534 \
+  --entrypoint /usr/local/bin/bucketfs CANDIDATE_IMAGE --version
 ```
 
-The runtime Pod was deleted first, leaving RustFS available for the final comparisons. After verification, the namespace deletion completed and a separate API lookup confirmed it was absent. Removal of the temporary Docker tag and local test files was also verified. The context remained selected as before the run.
+## Reproduce the integrated checks
+
+Use the [candidate Job template](full-namespace-job.yaml) in a dedicated
+test namespace. Use the approved test environment's image-loading
+mechanism. If using projected artifacts, verify the driver and launcher
+hashes against the recorded image and keep the mount identities unchanged.
+Prepare fresh synthetic input and
+output prefixes and provide the driver configuration through a Secret.
+Before allowing the test workload to exit, check that it reads lazy input
+and writes native output. Compare the driver and app mount views against
+the approved read-only node observation.
+
+```sh
+context=APPROVED_TEST_CONTEXT
+namespace=TEST_NAMESPACE
+pod=TEST_POD
+
+kubectl --context "$context" --namespace "$namespace" \
+  create --dry-run=server -f CANDIDATE_JOB_MANIFEST
+kubectl --context "$context" --namespace "$namespace" \
+  exec "$pod" -c app -- awk '$5 ~ /^\/bucketfs(\/|$)/' /proc/self/mountinfo
+kubectl --context "$context" --namespace "$namespace" \
+  logs "$pod" -c bucketfs --timestamps
+```
+
+After the workload exits, use an independent S3 observer to compare the
+output bytes and read the completion marker. For the example's managed
+marker, configure the observer's credentials separately and use disposable
+local files for the checks.
+
+```sh
+observed=$(mktemp -d)
+aws --endpoint-url "$S3_ENDPOINT_URL" s3api get-object \
+  --bucket "$TEST_BUCKET" --key "$ATTEMPT_PREFIX/output.txt" \
+  "$observed/output.txt" >/dev/null
+aws --endpoint-url "$S3_ENDPOINT_URL" s3api get-object \
+  --bucket "$TEST_BUCKET" --key "$ATTEMPT_PREFIX/.bucketfs-committed" \
+  "$observed/marker" >/dev/null
+cmp EXPECTED_OUTPUT_FILE "$observed/output.txt"
+printf 'bucketfs sync complete\n' | cmp - "$observed/marker"
+```
+
+Correlate the ordered mount events with an S3 trace limited to request
+methods, neutral object labels, and status codes. Check for no uploads
+during compute, no re-upload of unchanged input, and a marker PUT after
+all required writes, including any
+multipart completion. Record the Job result separately. Verify that owned
+mounts are gone before removing test resources, and check again afterward.
+Report unresolved mounts or cleanup failures in this same report.
