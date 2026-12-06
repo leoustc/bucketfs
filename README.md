@@ -8,6 +8,59 @@ durable results, and can then discard its execution environment. Temporary
 in-run data becomes durable only when published successfully. There is no local
 recovery journal.
 
+## Design Tricks
+
+- **Prepare the local workdir first.** Sync the entire S3 workdir prefix down
+  to a native local directory before mounting, including `lastuploadfile`.
+- **Keep the global namespace.** Mount each bucket through read-only FUSE;
+  files outside the workdir are downloaded only when needed.
+- **Bypass FUSE transparently.** Bind-mount the prepared local workdir over
+  its path inside the FUSE namespace. Applications retain the same S3-backed
+  path but perform native POSIX I/O on local storage.
+- **Separate computation from persistence.** Unmount the local binds and
+  stop and unmount FUSE before syncing results directly from local storage.
+  Neither sync direction passes through FUSE.
+- **Avoid competing S3 data paths.** Perform sync-down before starting FUSE
+  and sync-up after stopping it. This avoids contention between FUSE-driven
+  S3 requests and the direct S3 synchronization engine during these phases.
+- **Reduce sensitivity to HPC resource pressure.** CPU-intensive or
+  memory-intensive workloads can delay FUSE userspace requests under
+  scheduling or memory pressure. Native bind-mounted workdir I/O removes
+  that dependency from the main compute data path; lazy reads outside the
+  workdir still depend on FUSE and shared system resources.
+- **Sync only what changed.** Upload new and content-modified files, skipping
+  unchanged files and using multipart uploads for large files.
+- **Publish the last file separately.** Exclude `lastuploadfile` from normal
+  sync-up and upload it last if present and that workdir's sync succeeds.
+
+## Workflow
+
+```python
+# bucketfs start
+for b in writable_buckets:
+    sync_down(b.s3_workdir, b.local_workdir)
+for b in buckets:
+    fuse_mount(b)
+    if b.workdir:
+        bind_mount(b.local_workdir, b.workdir)
+
+# HPC workload
+run_hpc_workload()
+
+# bucketfs commit
+unmount_all_binds(reverse=True)
+stop_and_unmount_fuse(reverse=True)
+# Proceed only if teardown succeeds.
+for b in writable_buckets:
+    if sync_up(b.local_workdir, b.s3_workdir,
+               exclude=b.lastuploadfile):
+        put_last_file_if_present(b)
+```
+
+Sync-down includes the marker; sync-up skips unchanged files and never
+removes remote objects. The marker is uploaded last per workdir. Any failure
+is reported to the caller, and failed teardown prevents all uploads.
+
 ## Key Features
 
 1. **S3-scale global filesystem namespace.** Map globally addressable S3
