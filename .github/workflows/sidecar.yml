@@ -1,0 +1,144 @@
+name: Build and publish sidecar
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/leoustc/bucketfs
+  TEST_IMAGE: bucketfs-ci:tested
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Validate version
+        id: version
+        run: |
+          mapfile -t lines < VERSION
+          [[ ${#lines[@]} == 1 && ${lines[0]} =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version=${lines[0]}
+          [[ ${#version} -le 128 ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "$version" ]]
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfuse3-dev libcurl4-openssl-dev libssl-dev libexpat1-dev jq python3-yaml
+      - name: Run regression tests
+        run: |
+          make test
+          sh -n sidecar/entrypoint.sh
+          python3 -B sidecar/test.py
+          python3 -B sidecar/example/test.py
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Verify Docker context allowlist
+        run: |
+          output=$(mktemp -d)
+          probe=$(mktemp sidecar/ContextProbe.XXXXXXXX)
+          trap 'rm -rf -- "$output"; rm -f -- "$probe" "$probe.dockerignore"' EXIT
+          printf 'FROM scratch\nCOPY . /\n' > "$probe"
+          cp sidecar/Dockerfile.dockerignore "$probe.dockerignore"
+          docker buildx build -f "$probe" --output "type=local,dest=$output" .
+          diff -u <(printf '%s\n' VERSION sidecar/entrypoint.sh src/Makefile src/bucketfs.c) \
+            <(cd "$output" && find . -type f -printf '%P\n' | LC_ALL=C sort)
+      - name: Build and test the image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker buildx build --platform linux/amd64 --load -f sidecar/Dockerfile \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.version=$VERSION" -t "$TEST_IMAGE" .
+          [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$TEST_IMAGE")" == linux/amd64 ]]
+          actual=$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user 65534:65534 --entrypoint /usr/local/bin/bucketfs "$TEST_IMAGE" --version)
+          [[ "$actual" == "$VERSION" ]]
+      - name: Save tested image
+        if: github.event_name == 'push' && github.repository == 'leoustc/bucketfs'
+        run: |
+          mkdir image-artifact
+          docker image inspect --format '{{.Id}}' "$TEST_IMAGE" > image-artifact/image-id
+          docker save "$TEST_IMAGE" | gzip -1 > image-artifact/image.tar.gz
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: github.event_name == 'push' && github.repository == 'leoustc/bucketfs'
+        with:
+          name: tested-bucketfs-image
+          path: image-artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push' && github.repository == 'leoustc/bucketfs'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: bucketfs-ghcr-publish
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: tested-bucketfs-image
+          path: image-artifact
+      - name: Publish tested image to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          # Recheck main while holding the publish slot so queued runs cannot roll it back.
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          commit=$(git rev-parse HEAD)
+          main_commit=$(git rev-parse FETCH_HEAD)
+          main_version=$(git show FETCH_HEAD:VERSION)
+          [[ "$main_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ "$commit" != "$main_commit" ]] &&
+            { [[ "$GITHUB_REF_TYPE" == branch ]] || dpkg --compare-versions "$VERSION" le "$main_version"; }; then
+            echo 'Skipping publication because main has superseded this image.'
+            exit 0
+          fi
+
+          docker load --input image-artifact/image.tar.gz
+          [[ "$(docker image inspect --format '{{.Id}}' "$TEST_IMAGE")" == "$(cat image-artifact/image-id)" ]]
+          [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TEST_IMAGE")" == "$commit" ]]
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+
+          push_tag() {
+            local reference=$IMAGE:$1 output digest
+            docker tag "$TEST_IMAGE" "$reference" || return 1
+            output=$(docker push "$reference") || return 1
+            printf '%s\n' "$output" >&2
+            digest=$(awk '/digest: sha256:/ {print $3}' <<< "$output")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            printf '%s\n' "$digest"
+          }
+
+          version_digest=$(push_tag "$VERSION")
+          latest_digest=$(push_tag latest)
+          [[ "$version_digest" == "$latest_digest" ]]
+          printf 'Published %s:%s and %s:latest at `%s`.\n' \
+            "$IMAGE" "$VERSION" "$IMAGE" "$version_digest" | tee -a "$GITHUB_STEP_SUMMARY"

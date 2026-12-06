@@ -31,6 +31,12 @@ local storage for computation, and disposable compute infrastructure.
 computing to Kubernetes. It prepares and publishes an S3-backed workdir
 automatically, while the main application uses ordinary local POSIX files.
 
+Pull the Linux amd64 sidecar image from GitHub Container Registry.
+
+```sh
+docker pull ghcr.io/leoustc/bucketfs:0.3.0
+```
+
 - **Transparent object storage.** The sidecar handles S3 access; the main
   application needs no S3 credentials, SDK, or BucketFS commands.
 - **Native local I/O.** Share a disk-backed `emptyDir` workdir, with NVMe
@@ -47,9 +53,10 @@ automatically, while the main application uses ordinary local POSIX files.
 See the [sidecar guide](sidecar/README.md),
 [Kubernetes deployment example](sidecar/example/README.md), and
 [real MicroK8s smoke-test report](sidecar/example/SMOKETEST.md).
-The smoke test on MicroK8s v1.35.6 verified native NVMe-backed ext4 access,
-one application crash/restart, one sidecar crash/restart, preservation of
-local data, and successful marker-last publication to RustFS.
+The smoke test with the `0.2.3` development image on MicroK8s v1.35.6 verified
+native NVMe-backed ext4 access, one application crash/restart, one sidecar
+crash/restart, preservation of local data, and marker-last publication to
+RustFS.
 
 The sidecar targets Linux and Kubernetes 1.33 or later. It exposes the
 prepared native workdir directly to the app, not the surrounding standalone

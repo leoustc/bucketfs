@@ -16,9 +16,9 @@ The [MicroK8s smoke-test report](SMOKETEST.md) records the test plan, steps, acc
 
 ## Run the demo
 
-Build `bucketfs-sidecar:0.2.3` from the repository root using the [sidecar build instructions](../README.md). Run the commands below from the repository root as well.
+The manifest uses `ghcr.io/leoustc/bucketfs:0.3.0` for Linux amd64 nodes. Run the commands below from the repository root.
 
-Load the image onto the nodes eligible to run the runtime Pod. For a local kind cluster, use `kind load docker-image bucketfs-sidecar:0.2.3 --name YOUR_KIND_CLUSTER`. If your nodes pull from a registry, make the image available in your chosen registry and set the BucketFS image in [`sidecar/example/k8s.yaml`](k8s.yaml) to that reference before applying. The nodes also need access to the RustFS, AWS CLI, and Debian images in the manifest.
+If the registry image is unavailable, use the [local build instructions](../README.md) and load the resulting image onto every eligible node. For kind, run `kind load docker-image ghcr.io/leoustc/bucketfs:0.3.0 --name YOUR_KIND_CLUSTER`. The manifest uses `IfNotPresent` so the kubelet can reuse the loaded image. The nodes also need access to the RustFS, AWS CLI, and Debian images in the manifest.
 
 Select the context explicitly and create a fresh namespace. Keep this shell for verification so it retains the generated demo credentials.
 

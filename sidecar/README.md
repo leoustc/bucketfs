@@ -22,11 +22,17 @@ results, see [SMOKETEST.md](example/SMOKETEST.md).
 
 ## Build and configure
 
-Build the image from the repository root with Docker Buildx. The Dockerfile-specific allowlist limits the context to the BucketFS source, version, and wrapper.
+Pull the Linux amd64 image from GitHub Container Registry.
 
 ```sh
-docker buildx build --load -f sidecar/Dockerfile -t bucketfs-sidecar:0.2.3 .
-docker run --rm --network none --entrypoint /usr/local/bin/bucketfs bucketfs-sidecar:0.2.3 --version
+docker pull ghcr.io/leoustc/bucketfs:0.3.0
+```
+
+For a local build, use Docker Buildx from the repository root. The Dockerfile-specific allowlist limits the context to the BucketFS source, version, and wrapper.
+
+```sh
+docker buildx build --platform linux/amd64 --load -f sidecar/Dockerfile -t ghcr.io/leoustc/bucketfs:0.3.0 .
+docker run --rm --network none --entrypoint /usr/local/bin/bucketfs ghcr.io/leoustc/bucketfs:0.3.0 --version
 ```
 
 The entrypoint prepares one S3-backed writable workdir. Configure the sidecar container with the following environment variables and supply credentials from your runtime's secret mechanism.

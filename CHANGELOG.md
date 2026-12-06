@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Added a reusable Kubernetes BucketFS sidecar image and a RustFS deployment
   example under `sidecar/example/`. The application receives a native POSIX
@@ -11,7 +11,10 @@
   and sidecar-owned marker-last S3 publication.
 - Verified native NVMe-backed ext4 workdir access, one application restart,
   one sidecar restart, data preservation, and final publication in a live
-  MicroK8s/RustFS smoke test. See [SMOKETEST.md](sidecar/example/SMOKETEST.md).
+  MicroK8s/RustFS smoke test with the `0.2.3` development image. See
+  [SMOKETEST.md](sidecar/example/SMOKETEST.md).
+- Added GitHub Actions build and test coverage for the Linux amd64 sidecar
+  image and publication to `ghcr.io/leoustc/bucketfs` on main and version tags.
 
 ## 0.2.3
 

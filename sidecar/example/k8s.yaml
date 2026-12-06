@@ -168,7 +168,7 @@ spec:
             s3 s3api put-object --bucket workspace --key "jobs/$POD_UID/input.txt" --body /tmp/bucketfs-demo-input.txt
           fi
     - name: bucketfs
-      image: bucketfs-sidecar:0.2.3
+      image: ghcr.io/leoustc/bucketfs:0.3.0
       imagePullPolicy: IfNotPresent
       restartPolicy: Always
       securityContext:
