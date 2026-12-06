@@ -8,6 +8,8 @@ durable results, and can then discard its execution environment. Temporary
 in-run data becomes durable only when published successfully. There is no local
 recovery journal.
 
+For an architectural review of the project, see [Assessment from ChatGPT](ASSESSMENT_FROM_CHATGPT.md).
+
 ## Design Tricks
 
 - **Prepare the local workdir first.** Sync the entire S3 workdir prefix down
