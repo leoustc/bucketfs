@@ -101,15 +101,22 @@ separately and mark unexecuted checks NOT VERIFIED. Keep superseded reports
 and raw evidence under ignored `.agents/`. Publish only sanitized evidence.
 Omit credentials and use placeholders for environment-specific settings.
 
-After any runtime code or deployment YAML change, including C, shell
-launchers, Dockerfiles, and build or runtime manifests, run the relevant
-local tests first and then run isolated real MicroK8s regression in the
-approved test environment. Routine reruns in that environment have standing
-approval. Record PASS, FAIL, or NOT VERIFIED with the blocker and cleanup
-status. Keep test resources isolated. Production workload changes,
-cluster-wide configuration or policy changes, deployment outside the
-approved test scope, and release, push, or tag still require explicit
-authorization.
+## Release gates
+
+Standalone Linux is the mandatory release target. Test the exact versioned
+Debian package, including installation, upgrade after draining active
+daemons, lifecycle failures, transfer integrity and marker order. Shared
+core failures block publication.
+
+After runtime or deployment changes, run relevant local tests first.
+The Kubernetes sidecar is optional and experimental. Live MicroK8s testing
+is deferred for the Debian release. Require isolated real regression before
+claiming Kubernetes qualification or closing a live incident. Record PASS,
+FAIL or NOT VERIFIED with blockers and cleanup status. Respect explicit
+deferrals and never reuse an unsafe test environment. Routine isolated
+reruns have standing approval once the deferral is lifted and safe cleanup
+is verified. Production changes, cluster-wide changes, deployment outside
+test scope, push, tagging and release require explicit authorization.
 
 ## Existing development contract
 

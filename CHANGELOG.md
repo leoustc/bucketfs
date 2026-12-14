@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.2
+
+- Standalone Linux Debian release. [Drain with the original CLI before upgrading](README.md#drain-before-upgrading).
+  A mismatched CLI now refuses to commit an active daemon.
+- Parallelized workdir downloads and uploads across independent objects.
+  Set `transfer_workers` to 1–8 per bucket, default 4. Workers reuse HTTP
+  connections. Multipart parts stay sequential and markers follow all
+  successful data transfers. See the [package benchmark](README.md#standalone-transfer-benchmark).
+- Blocked publication after failed joins or incomplete teardown. Lazy
+  metadata errors now reach callers. Repeated or stalled listing pages
+  fail preparation.
+- Added protected mount peers, launcher verification and distinct Job
+  attempt prefixes for the experimental sidecar. Live testing is deferred.
+  [BFS-001](BUGS.md) remains open. Only matching release tags can publish images.
+
 ## 0.3.1
 
 - Added an opt-in full-namespace Kubernetes sidecar for controlled deployments.

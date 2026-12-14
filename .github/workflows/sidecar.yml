@@ -68,13 +68,13 @@ jobs:
             --user 65534:65534 --entrypoint /usr/local/bin/bucketfs "$TEST_IMAGE" --version)
           [[ "$actual" == "$VERSION" ]]
       - name: Save tested image
-        if: github.event_name == 'push' && github.repository == 'leoustc/bucketfs'
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'leoustc/bucketfs'
         run: |
           mkdir image-artifact
           docker image inspect --format '{{.Id}}' "$TEST_IMAGE" > image-artifact/image-id
           docker save "$TEST_IMAGE" | gzip -1 > image-artifact/image.tar.gz
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        if: github.event_name == 'push' && github.repository == 'leoustc/bucketfs'
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'leoustc/bucketfs'
         with:
           name: tested-bucketfs-image
           path: image-artifact/
@@ -83,7 +83,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: github.event_name == 'push' && github.repository == 'leoustc/bucketfs'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'leoustc/bucketfs'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -102,21 +102,36 @@ jobs:
         with:
           name: tested-bucketfs-image
           path: image-artifact
+      - name: Require unpublished version
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          # Only an authenticated, explicit missing manifest permits a push.
+          repo=${IMAGE#ghcr.io/}
+          bearer=$(printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GHCR_TOKEN" |
+            curl -fsS --config - "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" |
+            jq -er '.token | select(type == "string" and length > 0)')
+          [[ -n "$bearer" ]]
+          reply=$(printf 'oauth2-bearer = "%s"\n' "$bearer" |
+            curl -sS --config - -w '\n%{http_code}' \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+              "https://ghcr.io/v2/$repo/manifests/$VERSION")
+          if [[ "${reply##*$'\n'}" != 404 ]] ||
+             ! jq -se 'length == 1 and (.[0].errors | length == 1 and .[0].code == "MANIFEST_UNKNOWN")' <<< "${reply%$'\n'*}" >/dev/null; then
+            echo 'Version exists or absence could not be verified. Refusing to publish.' >&2
+            exit 1
+          fi
       - name: Publish tested image to GHCR
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
-          # Recheck main while holding the publish slot so queued runs cannot roll it back.
-          git fetch --no-tags --depth=1 origin refs/heads/main
+          # Recheck both refs under the publish lock. Never promote a stale build.
           commit=$(git rev-parse HEAD)
-          main_commit=$(git rev-parse FETCH_HEAD)
-          main_version=$(git show FETCH_HEAD:VERSION)
-          [[ "$main_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          if [[ "$commit" != "$main_commit" ]] &&
-            { [[ "$GITHUB_REF_TYPE" == branch ]] || dpkg --compare-versions "$VERSION" le "$main_version"; }; then
-            echo 'Skipping publication because main has superseded this image.'
-            exit 0
-          fi
+          git fetch --no-tags --depth=1 origin "refs/tags/$VERSION"
+          [[ "$commit" == "$(git rev-parse 'FETCH_HEAD^{commit}')" ]]
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          [[ "$commit" == "$(git rev-parse FETCH_HEAD)" ]]
+          [[ "$GITHUB_REF_NAME" == "$VERSION" && "$(cat VERSION)" == "$VERSION" ]]
 
           docker load --input image-artifact/image.tar.gz
           [[ "$(docker image inspect --format '{{.Id}}' "$TEST_IMAGE")" == "$(cat image-artifact/image-id)" ]]

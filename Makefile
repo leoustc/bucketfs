@@ -1,4 +1,4 @@
-.PHONY: help build test test-sidecar clean
+.PHONY: help build test test-sidecar benchmark-transfers benchmark-prefetch clean
 
 OUT_DIR ?= $(CURDIR)/build
 
@@ -6,6 +6,7 @@ help:
 	@echo "make build  Build a Debian package into build/"
 	@echo "make test   Run loopback lifecycle regression tests"
 	@echo "make test-sidecar  Run local sidecar and example tests"
+	@echo "make benchmark-transfers  Compare download and upload workers on loopback"
 	@echo "make clean  Remove local build artifacts"
 
 build:
@@ -13,6 +14,9 @@ build:
 
 test:
 	sh tests/run.sh
+
+benchmark-transfers benchmark-prefetch:
+	sh tests/run.sh --benchmark-transfers
 
 test-sidecar:
 	sh -n sidecar/entrypoint.sh

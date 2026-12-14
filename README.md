@@ -10,6 +10,11 @@ recovery journal.
 
 For an architectural review of the project, see [Assessment from ChatGPT](ASSESSMENT_FROM_CHATGPT.md).
 
+**Standalone Linux is the release target.** [Download the 0.3.2 amd64 Debian package](https://github.com/leoustc/bucketfs/releases/download/0.3.2/bucketfs_0.3.2_amd64.deb).
+[Drain active runtimes before upgrading](#drain-before-upgrading).
+The optional Kubernetes sidecar is experimental. Live 0.3.2 qualification
+is deferred. See [known issues](BUGS.md).
+
 ## Deployment Models
 
 BucketFS supports two complementary ways to run HPC on object storage:
@@ -31,10 +36,11 @@ local storage for computation, and disposable compute infrastructure.
 computing to Kubernetes. It prepares and publishes an S3-backed workdir
 automatically, while the main application uses ordinary local POSIX files.
 
-Pull the Linux amd64 sidecar image from GitHub Container Registry.
+For controlled testing, use the matching Linux amd64 image when available
+or [build from the same checkout](sidecar/README.md#build-and-configure).
 
 ```sh
-docker pull ghcr.io/leoustc/bucketfs:0.3.1
+docker pull ghcr.io/leoustc/bucketfs:0.3.2
 ```
 
 - **Transparent object storage.** The sidecar handles S3 access; the main
@@ -52,7 +58,7 @@ docker pull ghcr.io/leoustc/bucketfs:0.3.1
 
 See the [sidecar guide](sidecar/README.md),
 [Kubernetes deployment example](sidecar/example/README.md), and
-[0.3.1 smoke-test report](sidecar/example/SMOKETEST.md).
+[candidate smoke-test report](sidecar/example/SMOKETEST.md).
 
 The default workdir-only entrypoint targets Linux and Kubernetes 1.33 or later. It exposes the
 prepared native workdir directly to the app, not the surrounding standalone
@@ -104,17 +110,19 @@ its storage engine with a Kubernetes-specific lifecycle.
 for b in writable_buckets:
     sync_down(b.s3_workdir, b.local_workdir)
 for b in buckets:
-    fuse_mount(b)
-    if b.workdir:
-        bind_mount(b.local_workdir, b.workdir)
+    fuse_mount_and_wait_ready(b)
+for b in writable_buckets:
+    bind_mount(b.local_workdir, b.workdir)
+verify_all_views()
 
 # HPC workload
 run_hpc_workload()
 
 # bucketfs commit
+fence_and_quiesce_users()
 unmount_all_binds(reverse=True)
 stop_and_unmount_fuse(reverse=True)
-# Proceed only if teardown succeeds.
+verify_complete_teardown()  # Includes propagation in full-namespace mode.
 for b in writable_buckets:
     if sync_up(b.local_workdir, b.s3_workdir,
                exclude=b.lastuploadfile):
@@ -192,6 +200,7 @@ aws_access_key_id = REPLACE_WITH_ACCESS_KEY_ID
 aws_secret_access_key = REPLACE_WITH_SECRET_ACCESS_KEY
 s3PathStyleAccess = true
 workdir = /workflow-data/jobs/attempt-001
+transfer_workers = 4
 lastuploadfile = .exitcode
 ```
 
@@ -248,8 +257,40 @@ commit.
 | `s3PathStyleAccess` | `true` | Use the bucket in the URL path. Set `false` for virtual-host addressing. |
 | `cachepath` | `/tmp/bucketfs` | Private scratch base. Each bucket uses `<cachepath>/.<bucket>`. |
 | `workdir` | Unset | Writable subdirectory under `/<bucket>`. |
+| `transfer_workers` | `4` | Concurrent workdir objects for both startup downloads and commit uploads. Set `1` for serial transfers or choose up to `8`. |
 | `download_retries` | `5` | Transfer attempts for downloads and uploads. |
 | `lastuploadfile` | `.exitcode` | Exact workdir-relative marker path. An empty value disables special handling. |
+
+BucketFS processes one bucket at a time. All downloads finish before the
+first FUSE mount. Uploads start only after verified teardown. Independent
+objects can transfer in parallel, while parts of one large object stream
+sequentially. A failed or cancelled transfer blocks that workdir’s new
+marker. This setting leaves lazy FUSE reads unchanged.
+
+## Standalone transfer benchmark
+
+Run `make benchmark-transfers` on Linux with the build dependencies below,
+Python 3.9+ and `dpkg-deb`. The test runs the extracted amd64 Debian binary
+with simulated mounts and a synthetic HTTP endpoint on loopback. Each data
+GET and PUT incurs 10 ms of added delay. Each cell shows **download / upload
+in MiB/s** from median wall time over three runs, including the full
+`start` or `commit` command. The column is the shared `transfer_workers`
+setting. These figures measure concurrency on one machine. Real S3, TLS,
+network, mount and disk costs will differ.
+
+| Fixture per direction | 0.3.1 serial | 0.3.2 · 1 | 2 | 4 (default) | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 96 × 16 KiB | 1.46 / 1.45 | 1.49 / 1.48 | 2.95 / 2.90 | 5.84 / 5.62 | 11.24 / 10.53 |
+| 96 mixed, 23 MiB | 21.50 / 21.92 | 22.37 / 22.42 | 44.25 / 44.38 | 85.81 / 85.57 | 162.90 / 161.39 |
+| 8 × 8 MiB | 414.15 / 465.50 | 430.31 / 473.76 | 740.66 / 832.85 | 1263.63 / 1269.65 | 1729.08 / 1873.94 |
+
+The comparison used a local rebuild of the 0.3.1 tag with the same fixtures.
+The mixed set has 64 × 16 KiB, 24 × 256 KiB and 8 × 2 MiB. Half the outputs
+are new keys and half are same-size edits. The test checks all bytes, the
+PUT set and the final marker. Each object fits one PUT. Multipart parts
+remain sequential. With four workers, the mixed run took 268 ms to start
+and 269 ms to commit. Median daemon CPU time was 60 ms for the cycle and
+median peak RSS was 7,720 KiB. The fixture server runs separately.
 
 ## Completion and limits
 
@@ -287,6 +328,20 @@ relationships stay local. Multiply linked regular files are skipped. A failed
 teardown can leave a stale mount or retired scratch. Release any remaining
 users before removing retired scratch.
 
+## Drain before upgrading
+
+1. Keep the original executable and config available. Stop all readers and
+   writers, then run `bucketfs commit` with the **same binary** that started
+   each runtime. For a custom config use `bucketfs commit -f <config>` with
+   the original unchanged file, user and mount namespace.
+2. Require exit status zero and verify the expected S3 outputs and marker.
+   On failure, preserve scratch and inspect the log. If a different CLI
+   rejected an active daemon, use the original binary to finish. Do not
+   run a fresh start over unpublished data.
+3. Upgrade only after every runtime has drained. Finish Kubernetes attempts
+   using their original image and launcher. Start new Pods with a matched
+   image and launcher from the same revision.
+
 ## Build and test
 
 On Debian or Ubuntu, install `build-essential`, `pkg-config`, `libfuse3-dev`,
@@ -296,10 +351,17 @@ the sample configuration. To install the package for your architecture,
 run `sudo apt install "./build/bucketfs_$(dpkg --print-architecture).deb"`.
 The administrator creates the active config.
 
+Pull requests and pushes to main build and test both artifacts without publishing. The
+[image workflow](.github/workflows/sidecar.yml) publishes the tested image
+as `ghcr.io/leoustc/bucketfs:<VERSION>` and `:latest` only for a matching
+release tag at the tip of main. Release tags are immutable. The workflow
+refuses to overwrite an existing version or proceed if its absence is
+uncertain. Verify both registry digests independently after publication.
+
 `make test` exercises the lifecycle with simulated mounts and loopback S3
 endpoints, including incremental sync and signed multipart requests.
 `make test-sidecar` runs the wrapper and Kubernetes example checks.
-The [0.3.1 smoke-test report](sidecar/example/SMOKETEST.md) records local and
+The [candidate smoke-test report](sidecar/example/SMOKETEST.md) records local and
 integrated checks, including the crash-cleanup failure. Broader provider
 interoperability and performance validation remain open.
 

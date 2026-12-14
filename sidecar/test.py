@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
 MARKER = ".bucketfs-committed"
 FAKE_CLI = '''#!/usr/bin/env python3
@@ -315,6 +317,44 @@ class WrapperTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
+    def test_release_image_requires_matching_new_tag(self):
+        workflow = yaml.safe_load((HERE.parent / ".github/workflows/sidecar.yml").read_text())
+        jobs = workflow["jobs"]
+        publish = jobs["publish"]
+        guard = publish["if"]
+        self.assertIn("github.ref_type == 'tag'", guard)
+        self.assertIn("github.event_name == 'push'", guard)
+        self.assertEqual(publish["permissions"]["packages"], "write")
+        self.assertNotIn("packages", workflow["permissions"])
+        build = jobs["build"]["steps"]
+        self.assertIn('[[ "$GITHUB_REF_NAME" == "$version" ]]',
+                      next(step["run"] for step in build if step.get("id") == "version"))
+        self.assertEqual([step["if"] for step in build if "if" in step], [guard, guard])
+        steps = publish["steps"]
+        check = next(step["run"] for step in steps if step.get("name") == "Require unpublished version")
+        self.assertIn('push_tag "$VERSION"', steps[-1]["run"])
+        self.assertIn("push_tag latest", steps[-1]["run"])
+        self.assertIn("docker load", steps[-1]["run"])
+        # Run just the registry guard with a shell stub. No daemon or network.
+        mock = """
+        curl() {
+            cat >/dev/null
+            case "$*" in
+                *scope=*) printf '{"token":"fixture"}' ;;
+                *) printf '%s\\n%s' "$BODY" "$STATUS" ;;
+            esac
+        }
+        """
+        absent = '{"errors":[{"code":"MANIFEST_UNKNOWN"}]}'
+        for code, body, allowed in ((404, absent, True), (200, "{}", False),
+                                    (404, "{}", False), (404, "", False), (401, absent, False), (500, "", False)):
+            result = subprocess.run(["bash", "-eo", "pipefail", "-c", mock + check],
+                                    env=dict(os.environ, BODY=body, STATUS=str(code),
+                                             IMAGE=workflow["env"]["IMAGE"], GHCR_TOKEN="fixture",
+                                             GITHUB_ACTOR="fixture", VERSION="0.0.1"),
+                                    capture_output=True, timeout=4)
+            self.assertEqual(result.returncode == 0, allowed, result.stderr)
+
     def test_context_allowlist(self):
         self.assertEqual((HERE / "Dockerfile.dockerignore").read_text().splitlines(), [
             "**", "!VERSION", "!src/", "src/**", "!src/Makefile", "!src/bucketfs.c",

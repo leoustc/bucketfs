@@ -1,4 +1,85 @@
-# BucketFS 0.3.1 candidate smoke-test report
+# BucketFS smoke-test report
+
+## 0.3.2 local verification
+
+**[BFS-001](../../BUGS.md) remains open.** Standalone Debian validation
+gates this release. Both sidecar modes are experimental. Live MicroK8s
+qualification is deferred. Use controlled environments only.
+
+Before binding each writable directory, the driver creates a root-only
+peer of the underlying FUSE directory. The native bind propagates to that
+peer. Ordinary unmount there removes the original nested bind without
+looking up a path through disconnected FUSE. The app keeps its ordinary
+nested workdir. No descriptor to the native mount needs to stay open.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Cold cleanup primitive | **PASS** in a disposable VM | Three shallow and deep cases on Ubuntu Linux 6.8.0-136 with expired or zero cache timeouts. The original path returned `ENOTCONN`. Both guest views lost the native child before FUSE teardown. |
+| Local regression | **PASS** | 48 lifecycle tests plus multipart and mount guards. 36 sidecar and example tests. Debian and local Linux amd64 image version checks passed. |
+| Normal commit | **PASS** in the VM | The compiled driver and shell observer verified three FUSE buckets and two native ext4 workdirs. Both binds disappeared in reverse order before FUSE. The loopback S3 fixture saw the expected six-byte file and both exact per-workdir markers only after observer confirmation. |
+| Daemon and supervisor loss | **PASS** in the VM | Separate `SIGKILL` cases fenced an active unprivileged workload. After PID 1 loss, a fresh wrapper performed cleanup only and exited unsuccessfully. |
+| Refusal and retry | **PASS** in the VM | A busy consumer, a foreign overmount and a held writer lock each blocked cleanup. Removal succeeded after the fixture released the obstruction. A separate run interrupted cleanup after native removal and resumed with FUSE teardown. |
+| Retained 0.3.1 generation | **FAIL** | A read-only recheck found the same two native and three FUSE children in both node and kubelet views. That generation has no prepared peer. Resources remain isolated. |
+| Current full-image MicroK8s regression | **NOT VERIFIED** | Retained-resource cleanup is deferred. No cluster access or new workload for this revision. Kubernetes production qualification remains blocked. |
+
+### Release review follow-up
+
+The offline Linux amd64 image reported `0.3.2` without network access.
+Its local image ID was
+`sha256:3a30232abb1263d1eb04dd3b2e0b9c5fef9192347325b11036437860997cad67`.
+The VM used the same C source and launcher, compiled separately for the
+guest on Ubuntu Linux 6.8.0-136. All nine scenarios passed. The first seven
+exercised the full namespace with empty input lists. The normal path used
+the unprivileged launcher and a read-only gate, followed by a direct
+sealed CLI commit. Two standalone scenarios used the extracted Debian binary. They verified
+one lazy GET across two opens, native file bytes, data then marker,
+and zero PUTs with a busy read-only FUSE bucket. After releasing that
+reader, the fixture removed the remaining mount with an ordinary unmount.
+The VM did not exercise Kubernetes status handling or run the OCI image.
+
+| Regression | Local result | Evidence |
+| --- | --- | --- |
+| R01 · Teardown | **PASS** | Injected first and last join failures stopped both teardown paths. Simulated failed unmount and foreign child prevented publication. Partial rollback rejected a changed mount ID. |
+| R02 · Admission | **PASS** | Mock API and launcher checks accepted successful Job completion and stale running status after graceful return. Missing, waiting, unstarted, ungated and lost-view cases refused publication. |
+| R03 · Metadata | **PASS** | Direct callbacks distinguished 403, 503, malformed listing, unknown length, absence and real empty content. Cache allocation failure allowed a clean retry. |
+| R04 · Upgrade | **PASS** | Both mixed CLI directions refused publication. The matching binaries finished the original daemons. The test included source from released 0.3.1. |
+| R05 · Attempt isolation | **PASS** | Two synthetic Pod UIDs rendered distinct paths. Fixed and malformed writable prefixes failed before start. |
+| R06 · Listing progress | **PASS** | Repeated tokens, replayed keys and empty truncated pages blocked readiness. Valid multi-page listings completed. The test cap was eight pages. |
+| GHCR and hosted CI | **NOT VERIFIED** | Offline workflow tests checked the tag-only policy and refusal on existing or ambiguous versions. Hosted publishing is separate from this local test. |
+
+### Shared transfer workers
+
+**PASS** — The default four workers overlapped across independent objects.
+Downloads joined before mounting. Data PUTs followed complete simulated
+teardown, and each bucket's marker followed all successful joins. Worker
+creation and join failures, cancellation and transfer errors suppressed publication
+of the affected marker. Two multipart objects overlapped with sequential
+parts within each object.
+
+The [standalone benchmark](../../README.md#standalone-transfer-benchmark)
+verified bytes and marker order in 36 runs against loopback with simulated
+mounts. These measurements exclude Kubernetes and real provider latency.
+
+### Earlier protected-peer and retained-resource evidence
+
+The retained Pod and its owner matched the original test records. All
+containers in that Pod were terminal. The visible propagation paths and
+parent relationships matched the recorded tree. The observer lacked
+access to some processes' open files and working directories, so it could
+not rule out active users. The original generation has no protected route
+around the disconnected FUSE parent. No unmount, detach or deletion was
+attempted during this recheck.
+
+All seven full-namespace VM scenarios preserved the local test bytes and ended
+with zero child mounts in the guest's shared and receiving namespaces.
+The six abnormal cases made no S3 requests after initial preparation.
+These tests used a locally compiled driver, real guest mounts and a
+synthetic endpoint. Local image checks covered version and launcher identity.
+Cleanup requires a surviving supervisor or a permitted restart, a trusted
+mount owner, cooperative workloads and an available observer. It cannot
+restore open FUSE handles or recover an already lost Pod.
+
+## 0.3.1 integrated baseline
 
 **Status: the full-namespace sidecar is an early feature for controlled
 deployments.** The live candidate passed ordinary Job completion, graceful
@@ -6,7 +87,7 @@ Pod deletion, application restart, and fresh-Pod restore. Crash cleanup
 failed and remains open under [BFS-001](../../BUGS.md). The earlier synthetic
 FUSE fixture remains separate evidence for mount feasibility.
 
-## Candidate and environments
+### Candidate and environments
 
 | Item | Recorded evidence |
 | --- | --- |
@@ -29,7 +110,7 @@ and deployment manifests. Rebuilding those sources with the original
 `0.3.1` rebuild was verified locally. The retained crash-test mounts made
 the test environment unsuitable for another live regression.
 
-## Ordered lifecycle
+### Ordered lifecycle
 
 The candidate downloads all configured workdirs before starting FUSE. All
 read-only bucket mounts become ready before any native writable workdir is
@@ -45,7 +126,7 @@ Each workdir's configured marker is uploaded separately and last after its
 required transfers succeed. A fresh marker records data publication. Check
 the application result separately.
 
-## Integrated observations
+### Integrated observations
 
 The app saw three read-only FUSE buckets and two writable native ext4
 workdirs on disk-backed `emptyDir`. Driver, observer, app, and read-only
@@ -115,7 +196,7 @@ The Job eventually reached `Failed` at its active deadline. The five
 mounts still appeared in both node views, and the two native bind roots
 were marked deleted. Job termination did not clear the export tree.
 
-## Earlier feasibility and local results
+### Earlier feasibility and local results
 
 In the live fixture run, an unprivileged app read two distinct FUSE payloads
 and could not write to the read-only trees. The fixture recorded no payload
@@ -142,7 +223,7 @@ API and commit failure, lost readiness, and refusal to remount a lost
 generation. The candidate requires a fresh Pod after FUSE generation loss.
 Recovery into that Pod uses a selected previously published S3 state.
 
-## Acceptance matrix
+### Acceptance matrix
 
 | Check | Result | Evidence |
 | --- | --- | --- |
@@ -181,6 +262,7 @@ command.
 
 ```sh
 make test test-sidecar
+make benchmark-transfers
 make build OUT_DIR="$(mktemp -d)"
 docker run --rm --network none --cap-drop ALL \
   --security-opt no-new-privileges --user 65534:65534 \
@@ -189,12 +271,12 @@ docker run --rm --network none --cap-drop ALL \
 
 ## Reproduce the integrated checks
 
-Use the [candidate Job template](full-namespace-job.yaml) in a dedicated
+Wait for verified clearance of the retained generation. Use the
+[candidate Job template](full-namespace-job.yaml) in a dedicated
 test namespace. Use the approved test environment's image-loading
-mechanism. If using projected artifacts, verify the driver and launcher
-hashes against the recorded image and keep the mount identities unchanged.
-Prepare fresh synthetic input and
-output prefixes and provide the driver configuration through a Secret.
+mechanism and run the complete candidate image for qualification.
+Follow the [attempt-specific setup](README.md#full-namespace-job-example).
+Use immutable synthetic inputs and a fresh results prefix per Pod UID.
 Before allowing the test workload to exit, check that it reads lazy input
 and writes native output. Compare the driver and app mount views against
 the approved read-only node observation.
@@ -218,6 +300,8 @@ marker, configure the observer's credentials separately and use disposable
 local files for the checks.
 
 ```sh
+pod_uid=$(kubectl --context "$context" --namespace "$namespace" get pod "$pod" -o jsonpath='{.metadata.uid}')
+ATTEMPT_PREFIX="attempts/${pod_uid:?}"
 observed=$(mktemp -d)
 aws --endpoint-url "$S3_ENDPOINT_URL" s3api get-object \
   --bucket "$TEST_BUCKET" --key "$ATTEMPT_PREFIX/output.txt" \

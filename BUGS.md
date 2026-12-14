@@ -2,7 +2,7 @@
 
 ## BFS-001 — Abrupt daemon loss can leave node mounts
 
-- **Status** Open, confirmed in 0.3.1 qualification.
+- **Status** Open. Confirmed in 0.3.1. The 0.3.2 cleanup path passed offline VM tests. Live verification is deferred for the standalone Debian release.
 - **Severity** High for node operation and test cleanup.
 - **Affected mode** The opt-in full-namespace Kubernetes sidecar.
 
@@ -43,11 +43,40 @@ Re-run normal Job and graceful Pod publication, including marker-last order.
 
 ### Current evidence
 
+New full-namespace generations prepare a protected peer of each FUSE
+workdir before binding native data. This gives a surviving or restarted
+driver a route to remove the original bind after FUSE disconnects.
+Cleanup requires exclusive ownership, a fenced workload and independent
+mount observations. It cannot publish results. The driver must survive
+or be restarted to perform cleanup. Older generations lack this route.
+
+The 0.3.2 source passed nine offline kernel scenarios,
+including daemon and supervisor loss, busy and foreign mounts, interrupted
+cleanup and standalone refusal with a busy FUSE reader. Local tests also
+verify that an unconfirmed worker join prevents publication. That failure
+terminates the daemon to avoid freeing live worker state and can leave
+mounts requiring independent cleanup. The last authorized live cleanup
+stopped during read-only inspection. Both node and kubelet views
+still showed the original five child mounts. The workload had stopped,
+but the observer could not exclude references held by privileged processes.
+No mounts or resources were removed. Live regression requires an operator
+to verify quiescence, isolate the affected tree and confirm removal in both
+views before the test environment is reused. Cleanup and live testing
+remain deferred. No new live observation was made for this revision.
+
+Full-namespace publication now requires one cooperative launcher, a
+generation-specific observer receipt and exclusive writer access. If
+the launcher or its mount view is lost, keep the attempt fenced. Use a
+fresh Pod after verifying cleanup. These changes have local coverage only.
+[Drain active runtimes before upgrading](README.md#drain-before-upgrading).
+
+The following results apply to the **0.3.1 live candidate**.
+
 | Result | Scope |
 | --- | --- |
 | **PASS** | Normal Job completion, graceful Pod deletion, same-Pod app restart, fresh-Pod restore, and independent S3 byte and marker-last checks. Daemon-loss and handled sidecar-interruption fencing prevented publication. |
 | **FAIL** | Full-namespace cleanup after daemon `SIGKILL`. A Job with a handled sidecar interruption also remained active during the 55-second observation. |
 | **NOT VERIFIED** | Abrupt sidecar process kill, live busy-mount injection, and execution of the complete candidate OCI image on the node. The live test used checksum-verified candidate artifacts over the released runtime base. |
 
-See the [0.3.1 smoke-test report](sidecar/example/SMOKETEST.md) for the exact
+See the [smoke-test report](sidecar/example/SMOKETEST.md) for the exact
 scope of the local and integrated checks.

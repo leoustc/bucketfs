@@ -12,7 +12,7 @@ The example requires a Linux node and container runtime that expose `/dev/fuse` 
 
 See [Kubernetes native sidecars](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/) and the [RustFS container guide](https://docs.rustfs.com/en/installation/container/docker).
 
-The [0.3.1 smoke-test report](SMOKETEST.md) records local and integrated
+The [candidate smoke-test report](SMOKETEST.md) records local and integrated
 checks for the opt-in full-namespace mode. See [known issues](../../BUGS.md)
 before evaluating it.
 
@@ -97,31 +97,70 @@ Run `python3 -B sidecar/example/test.py` from the repository root. It uses PyYAM
 
 ## Full-namespace Job example
 
-[full-namespace-job.yaml](full-namespace-job.yaml) exercises the opt-in 0.3.1
-sidecar on Kubernetes 1.33+ Linux in a controlled environment. The template
-uses a local tag. Load the image onto eligible test nodes using the cluster's
-existing image-load mechanism. The separate workdir-only demo stays pinned
-to `0.3.0`.
-
-```sh
-docker pull ghcr.io/leoustc/bucketfs:0.3.1
-docker tag ghcr.io/leoustc/bucketfs:0.3.1 bucketfs-namespace-candidate:local
-docker run --rm --network none --cap-drop ALL --user 65534:65534 \
-  --entrypoint /usr/local/bin/bucketfs bucketfs-namespace-candidate:local --version
-```
-
-For a local build, use the [sidecar build instructions](../README.md#build-and-configure)
-and tag the resulting image as `bucketfs-namespace-candidate:local`.
+[full-namespace-job.yaml](full-namespace-job.yaml) targets the experimental
+0.3.2 sidecar on Kubernetes 1.33+ Linux. [Build the candidate](../README.md#build-and-configure)
+and load `bucketfs-namespace-candidate:local` onto eligible nodes using the
+cluster's existing image loader. Pin the same image throughout the attempt.
+Use the launcher from that exact checkout. The published 0.3.1 image lacks
+the new launcher protocol. The separate workdir-only demo stays on 0.3.0.
 
 Use an isolated test namespace whose policy admits the privileged driver. Qualify mount propagation on the target kubelet/CRI first. The app runs as UID/GID 10001 with all capabilities dropped. Its image needs a POSIX shell, `awk`, `flock`, `setsid`, `date` and `stat` for the launcher. The separate observer runs as UID/GID 10002. Only the driver mounts the projected token. The template grants `get` on Pods in the isolated namespace because the Job controller chooses the Pod name.
 
-Prepare two S3 buckets for the synthetic workload. Seed `reference/lazy.txt` with `reference input` and `results/attempt/input.txt` with `staged input`. Choose a fresh writable attempt prefix and adjust the workload path and config together. Provide a mode-0600 INI with `cachepath = /data/cache` in both sections, an empty workdir for `reference`, and `workdir = /results/attempt` plus `lastuploadfile = .bucketfs-committed` for `results`. Use separate endpoint, region, addressing mode and credential values per section as needed. Supply credentials scoped to the test buckets and use TLS for external storage. The candidate reserves this marker name for its own publication and rejects an inherited copy. Other configured marker names retain the usual application-owned behavior.
+Seed two immutable inputs, `reference/lazy.txt` containing `reference input`
+and `results/seed/input.txt` containing `staged input`. Supply a private
+mode-0600 INI with per-bucket credentials, region, addressing and endpoint.
+Use TLS and grant only the access required for the test. Set
+`cachepath = /data/cache` for both buckets. Omit the workdir for `reference`.
+In the `results` section use these literal, unquoted lines.
 
-From an explicitly selected test context and fresh namespace, create the config Secret from that file and the launcher ConfigMap from `sidecar/namespace.sh`. Then check admission with server dry-run and run the Job. Verify `results/attempt/output.txt` and `results/attempt/.bucketfs-committed` independently through S3 after the app exits. Use sidecar and observer logs to check gate admission and teardown. Before deleting test resources, verify the exact Pod's propagated mount tree is clear using an authorized node observer. See [BFS-001](../../BUGS.md#bfs-001--abrupt-daemon-loss-can-leave-node-mounts) for crash-cleanup limits.
+```ini
+workdir = /results/attempts/@POD_UID@
+lastuploadfile = .bucketfs-committed
+```
+
+The example sets `BUCKETFS_POD_ATTEMPT=1` and requires every nonempty
+workdir to end in `/@POD_UID@`. The driver substitutes the Pod UID only
+there. Each replacement Pod writes a fresh prefix, even if the Job controller
+overlaps attempts. A container restart in the same Pod keeps the same path.
+The managed marker must be absent at startup. For recovery, verify an older
+attempt's marker and bytes, then select its immutable outputs as inputs for
+the next attempt. Keep the new output prefix separate. Custom configurations
+must enforce one writer per prefix through publication.
+
+Use the `k` function above with an explicitly chosen context and a fresh
+isolated namespace. Set `private_config` to your INI file. Select the exact
+Pod whose output you want to verify if there are multiple attempts.
 
 ```sh
 k create secret generic bucketfs-full-namespace --from-file=config="$private_config"
 k create configmap bucketfs-namespace-launcher --from-file=sidecar/namespace.sh
 k create --dry-run=server -f sidecar/example/full-namespace-job.yaml
 k create -f sidecar/example/full-namespace-job.yaml
+k get pods -l job-name=bucketfs-full-namespace
+pod=SELECTED_TEST_POD
+pod_uid=$(k get pod "$pod" -o jsonpath='{.metadata.uid}')
+k wait --for=condition=complete job/bucketfs-full-namespace --timeout=900s
 ```
+
+After the launcher and driver exit, use a separately configured read-only
+S3 observer for the results bucket. Set `S3_ENDPOINT_URL` for that observer.
+
+```sh
+(
+  set -eu
+  prefix="attempts/${pod_uid:?}"
+  observed=$(mktemp -d)
+  trap 'rm -r -- "$observed"' 0
+  for name in output.txt .bucketfs-committed; do
+    aws --endpoint-url "$S3_ENDPOINT_URL" s3api get-object --bucket results \
+      --key "$prefix/$name" "$observed/$name" >/dev/null
+  done
+  printf 'computed output\n' | cmp - "$observed/output.txt"
+  printf 'bucketfs sync complete\n' | cmp - "$observed/.bucketfs-committed"
+)
+```
+
+Check app status separately. Verify the observer and driver teardown events
+and confirm the Pod's propagated mounts are gone in the authorized node
+views before removing test resources. Stop on any residuals.
+See [BFS-001](../../BUGS.md) for crash-cleanup limits.

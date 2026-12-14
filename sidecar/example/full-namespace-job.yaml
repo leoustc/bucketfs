@@ -90,10 +90,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: BUCKETFS_POD_ATTEMPT
+              value: "1"
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: BUCKETFS_POD_ATTEMPT
+              value: "1"
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -133,8 +137,8 @@ spec:
             - |
               test "$(cat /bucketfs/reference/lazy.txt)" = 'reference input'
               if (printf x >> /bucketfs/reference/lazy.txt) 2>/dev/null; then exit 1; fi
-              cd /bucketfs/results/attempt
-              test "$(cat input.txt)" = 'staged input'
+              cd "/bucketfs/results/attempts/$POD_UID"
+              test "$(cat /bucketfs/results/seed/input.txt)" = 'staged input'
               printf '%s\n' 'computed output' > output.txt
           env: *podUid
           securityContext:

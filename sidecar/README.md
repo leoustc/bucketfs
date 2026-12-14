@@ -18,32 +18,34 @@ If the Pod or node is lost, restore previously committed S3 state into a fresh P
 
 For a deployment walkthrough, see the [Kubernetes example](example/README.md).
 For the local and integrated checks, see the
-[0.3.1 smoke-test report](example/SMOKETEST.md).
+[candidate smoke-test report](example/SMOKETEST.md).
 
 ## Full-namespace Jobs
 
-This opt-in 0.3.1 feature is for controlled deployments. It exposes each configured bucket at `/bucketfs/<bucket>`. Reads outside writable workdirs use read-only FUSE and fetch content on demand. Each writable workdir is a native bind from a disk-backed Pod `emptyDir`. A small memory-backed `emptyDir` carries the mount tree. Only the trusted driver sidecar is privileged and uses `/dev/fuse`. The non-root app receives ordinary POSIX paths and a launcher that checks its own mount namespace. Config, credentials, raw scratch, and the Pod API token stay in the driver.
+This opt-in feature is for controlled deployments. It exposes each configured bucket at `/bucketfs/<bucket>`. Reads outside writable workdirs use read-only FUSE and fetch content on demand. Each writable workdir is a native bind from a disk-backed Pod `emptyDir`. A small memory-backed `emptyDir` carries the mount tree. Only the trusted driver sidecar is privileged and uses `/dev/fuse`. The non-root app receives ordinary POSIX paths and a launcher that checks its own mount namespace. Config, credentials, raw scratch, and the Pod API token stay in the driver.
 
 The driver verifies and makes the exact Pod disk mount private before exporting binds. Prefetch completes for every workdir before FUSE starts. Every FUSE session is ready before native binds are exported. An unprivileged mount observer checks propagation and stays alive through driver termination. The driver takes an exclusive writer lock, removes the native mounts, stops the FUSE workers, strictly unmounts FUSE, and gets the observer's teardown confirmation before uploading.
 
-The wrapper checks current container termination and exact Pod identity through the Kubernetes API. It supports successful Jobs with `Never` or `OnFailure` and verified graceful Pod deletion. API failure, a busy writer, and unverified teardown block publication. Check both application success and the attempt-specific S3 marker. After driver or FUSE loss the candidate stops cooperative workloads, preserves local files while the Pod volume exists, and refuses to mount a second generation in that Pod. Verify node-side cleanup before disposing of a failed Pod. Restore a chosen published prefix into a fresh attempt and recompute as needed.
+The candidate supports one cooperative app launcher. It signals entry and verified return with locks on the read-only gate. The observer records each transition, and an interrupted entry blocks publication. A heartbeat or app mount-view loss requires a fresh Pod. The wrapper checks the exact Pod and gated spec through the Kubernetes API. It supports successful Jobs with `Never` or `OnFailure` and verified graceful Pod deletion. API failure, a busy writer, and unverified teardown block publication. Check both application success and the attempt-specific S3 marker. After driver or FUSE loss the candidate stops cooperative workloads, preserves local files while the Pod volume exists, and refuses to mount a second generation in that Pod. Verify node-side cleanup before disposing of a failed Pod. Restore a chosen published prefix into a fresh attempt and recompute as needed.
 
-Live tests covered normal Jobs, graceful Pod deletion, and S3 transfers. Abrupt daemon loss left native and FUSE mounts on the node. Review [BFS-001](../BUGS.md#bfs-001--abrupt-daemon-loss-can-leave-node-mounts) and the [Job template and prerequisites](example/README.md#full-namespace-job-example).
+The 0.3.1 live tests covered normal Jobs, graceful Pod deletion, and S3 transfers. Abrupt daemon loss left native and FUSE mounts on the node. Review [BFS-001](../BUGS.md#bfs-001--abrupt-daemon-loss-can-leave-node-mounts) and the [Job template and prerequisites](example/README.md#full-namespace-job-example).
 
 ## Build and configure
 
-Pull the Linux amd64 image from GitHub Container Registry.
+The optional Linux amd64 sidecar is experimental. Live MicroK8s qualification is deferred for 0.3.2. If available, pull the matching image for controlled testing.
 
 ```sh
-docker pull ghcr.io/leoustc/bucketfs:0.3.1
+docker pull ghcr.io/leoustc/bucketfs:0.3.2
 ```
 
-For a local build, use Docker Buildx from the repository root. The Dockerfile-specific allowlist limits the context to the BucketFS source, version, and wrapper.
+Alternatively, build locally from the repository root and use the launcher from the same checkout. The Dockerfile-specific allowlist limits the context to the BucketFS source, version, and wrapper.
 
 ```sh
-docker buildx build --platform linux/amd64 --load -f sidecar/Dockerfile -t ghcr.io/leoustc/bucketfs:0.3.1 .
-docker run --rm --network none --entrypoint /usr/local/bin/bucketfs ghcr.io/leoustc/bucketfs:0.3.1 --version
+docker buildx build --platform linux/amd64 --load -f sidecar/Dockerfile -t bucketfs-namespace-candidate:local .
+docker run --rm --network none --entrypoint /usr/local/bin/bucketfs bucketfs-namespace-candidate:local --version
 ```
+
+The default workdir-only entrypoint uses four transfer workers. Full-namespace configurations can set `transfer_workers` from 1 through 8 per bucket for both directions.
 
 The entrypoint prepares one S3-backed writable workdir. Configure the sidecar container with the following environment variables and supply credentials from your runtime's secret mechanism.
 

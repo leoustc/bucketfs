@@ -30,8 +30,8 @@ input reads outside it, and only explicit commit uploads outputs.
 
 Both `bucketfs start` and `bucketfs commit` default to
 `/etc/bucketfs/config`. Either accepts `-f <config>`. The daemon matches a
-commit request to its canonical config and parsed settings, effective user,
-and mount namespace.
+commit request to its version, canonical config and parsed settings,
+effective user and mount namespace. [Drain each daemon before upgrading](README.md#drain-before-upgrading).
 
 | Phase | Behavior |
 | --- | --- |
@@ -42,10 +42,31 @@ and mount namespace.
 
 A private Unix socket carries commit requests and status. Startup reports
 readiness over a separate channel. A busy writable mount or failed
-quiescence prevents upload. SIGINT and SIGTERM request teardown or cancel an
+quiescence prevents upload. If a FUSE join fails, the daemon exits without
+freeing potentially live sessions or starting publication. SIGINT and SIGTERM request teardown or cancel an
 active commit. There is no automatic restart.
 
+Lazy metadata lookups propagate failed HEAD and LIST requests and unknown
+lengths. A zero-length placeholder alone cannot establish an empty object.
+A single listing can span at most 65,536 pages. Repeated tokens, repeated
+page-leading keys and empty truncated pages fail the listing. The guard
+keeps two fixed-size digests per continued page. Preparation also retains
+one baseline entry per file.
+
 ## Folder sync and publication
+
+Each bucket uses one `transfer_workers` limit for both directions (1–8,
+default 4). Buckets run in sequence. The caller counts as one worker.
+Each worker owns a curl handle and handles one object at a time, including
+all parts of a multipart upload. Lazy FUSE reads run outside this pool.
+
+Download workers take distinct slots in the sorted baseline and join
+before the first FUSE mount. After verified teardown, upload workers share
+one directory walk. Each takes a checked file descriptor under a lock,
+then compares and streams the file outside the lock. A failure cancels
+outstanding work for that bucket. The coordinator joins all workers before
+publishing a marker or starting another bucket. Completed writes can remain
+if another transfer fails.
 
 Sync-down records the canonical S3 key, size, and streaming SHA-256 digest
 of every successfully prefetched file. This per-bucket baseline stays in
@@ -105,7 +126,9 @@ writers have stopped. It publishes `.bucketfs-committed` last. This marker
 reports data publication, not application success. The standard standalone
 start/commit behavior remains unchanged.
 
-No PVC or persistent recovery journal is required. A new Pod restores a
+Kubernetes storage is limited to disposable Pod-local `emptyDir` volumes.
+There is no PVC, PV, CSI driver, StorageClass, hostPath, additional storage
+service or persistent recovery journal. A new Pod restores a
 selected published S3 prefix or starts a new computation. Pod or node loss
 can destroy uncommitted local data. See the
 [deployment example](sidecar/example/README.md).
@@ -118,14 +141,22 @@ The privileged driver verifies and privatizes the separate disk-backed
 generation in its own mount namespace. A read-only mount observer confirms
 propagated teardown before the driver starts sync-up.
 
-The candidate checks current Pod and application state and takes an exclusive
-writer gate before finalization. A lost FUSE generation fences cooperative
-workloads and requires a fresh Pod. The orderly lifecycle passed integrated
-tests. Crash cleanup failed and limits this feature to controlled
-deployments. See the [known issues](BUGS.md) and
+The full-namespace template has one cooperative app launcher. An observer
+records its entry and return in the Pod gate. A new entry invalidates the
+previous return. A lost view leaves the entry unfinished. Both the driver
+and the daemon require the observer's current return receipt and exclusive
+writer access before finalization. The driver also checks Pod status. A
+lost FUSE generation requires a fresh Pod. The 0.3.1 integrated test passed
+the orderly lifecycle and failed crash cleanup. Live candidate testing is
+pending. Use controlled deployments only. See the [known issues](BUGS.md) and
 [smoke-test report](sidecar/example/SMOKETEST.md).
 
 ## Boundaries and validation
+
+Standalone Linux Debian validation gates releases. The optional sidecar
+shares the same correctness requirements. Live MicroK8s qualification is
+deferred for 0.3.2. It remains a prerequisite for Kubernetes production
+claims and for closing [BFS-001](BUGS.md).
 
 - Each writable S3 prefix has one writer. External updates to its contents
   during a run are unsupported. Sync is one-way in each phase, with no

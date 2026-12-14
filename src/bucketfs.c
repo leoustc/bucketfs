@@ -6,6 +6,7 @@
 #define SIDECAR_GATE "/run/bucketfs-gate"
 #define SIDECAR_WRITER 10001
 #define SIDECAR_OBSERVER 10002
+#define MAX_TRANSFER_WORKERS 8
 
 #include <fuse3/fuse.h>
 #include <fuse3/fuse_lowlevel.h>
@@ -14,6 +15,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <sys/signalfd.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -26,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <search.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <ctype.h>
@@ -67,6 +70,7 @@ typedef struct {
     char aws_secret_access_key[256];
     bool s3_path_style;
     int download_retries;
+    int transfer_workers;
 } config_t;
 
 typedef struct {
@@ -123,6 +127,8 @@ static atomic_bool G_stop_workers;
 static __thread bool G_in_fuse;
 static const char *G_progname = NULL;
 static __thread bucket_ctx *G_active_ctx = NULL;
+static __thread CURL *G_transfer_curl;
+static __thread atomic_bool *G_transfer_stop;
 static bool G_shared_namespace;
 
 static bucket_ctx *current_ctx(void) {
@@ -142,13 +148,14 @@ static paths_t *paths(void) {
     return ctx ? &ctx->path : &G_path;
 }
 
-static void dir_cache_init(bucket_ctx *ctx) {
-    if (!ctx) return;
-    pthread_mutex_init(&ctx->synced_lock, NULL);
+static int dir_cache_init(bucket_ctx *ctx) {
+    int err = pthread_mutex_init(&ctx->synced_lock, NULL);
+    if (err) return -err;
     ctx->synced_dirs = NULL;
     ctx->synced_len = 0;
     ctx->synced_cap = 0;
     ctx->synced_init = true;
+    return 0;
 }
 
 static bool dir_cache_has(bucket_ctx *ctx, const char *s3_dir) {
@@ -165,27 +172,29 @@ static bool dir_cache_has(bucket_ctx *ctx, const char *s3_dir) {
     return found;
 }
 
-static void dir_cache_add(bucket_ctx *ctx, const char *s3_dir) {
-    if (!ctx || !ctx->synced_init || !s3_dir) return;
+static int dir_cache_add(bucket_ctx *ctx, const char *s3_dir) {
+    if (!ctx || !ctx->synced_init || !s3_dir) return -EINVAL;
     pthread_mutex_lock(&ctx->synced_lock);
     for (size_t i = 0; i < ctx->synced_len; i++) {
         if (!strcmp(ctx->synced_dirs[i], s3_dir)) {
             pthread_mutex_unlock(&ctx->synced_lock);
-            return;
+            return 0;
         }
     }
     if (ctx->synced_len == ctx->synced_cap) {
         size_t cap = ctx->synced_cap ? ctx->synced_cap * 2 : 64;
-        char **p = realloc(ctx->synced_dirs, cap * sizeof(char *));
+        char **p = reallocarray(ctx->synced_dirs, cap, sizeof(char *));
         if (!p) {
             pthread_mutex_unlock(&ctx->synced_lock);
-            return;
+            return -ENOMEM;
         }
         ctx->synced_dirs = p;
         ctx->synced_cap = cap;
     }
-    ctx->synced_dirs[ctx->synced_len++] = strdup(s3_dir);
+    char *copy = strdup(s3_dir);
+    if (copy) ctx->synced_dirs[ctx->synced_len++] = copy;
     pthread_mutex_unlock(&ctx->synced_lock);
+    return copy ? 0 : -ENOMEM;
 }
 
 static void dir_cache_free(bucket_ctx *ctx) {
@@ -210,18 +219,22 @@ static void dir_cache_free(bucket_ctx *ctx) {
 static void log_info(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    flockfile(stderr);
     fprintf(stderr, "[INFO] ");
     vfprintf(stderr, fmt, ap);
     fprintf(stderr, "\n");
+    funlockfile(stderr);
     va_end(ap);
 }
 
 static void log_warn(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    flockfile(stderr);
     fprintf(stderr, "[WARN] ");
     vfprintf(stderr, fmt, ap);
     fprintf(stderr, "\n");
+    funlockfile(stderr);
     va_end(ap);
 }
 
@@ -246,6 +259,12 @@ static bool termination_requested(void) {
 }
 
 static bool transfer_cancelled(void) {
+    if (G_transfer_stop) {
+        /* Only the coordinator consumes signals, after joining the pool. */
+        struct pollfd pending = { .fd = G_signal_fd, .events = POLLIN };
+        if (poll(&pending, 1, 0) != 0) atomic_store(G_transfer_stop, true);
+        return atomic_load(G_transfer_stop);
+    }
     return G_in_fuse ? atomic_load(&G_stop_workers) : termination_requested();
 }
 
@@ -360,8 +379,7 @@ static int s3_list_prefix(const char *fuse_path,
                           int (*cb)(const char *, void *),
                           void *arg);
 static int s3_object_stat(const char *s3_path, long long *size_out);
-static bool s3_prefix_exists(const char *s3_prefix);
-static int prefetch_one(const char *path, void *arg);
+static int s3_prefix_stat(const char *s3_prefix);
 
 static bool is_in_workdir(const char *path) {
     if (!*cfg()->workdir || !path) return false;
@@ -428,10 +446,9 @@ static int ensure_cached_any(const char *fuse_path) {
     if (stat_rc == -ENOENT) {
         char s3_dir[PATH_MAX];
         if (s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir)) != 0) return -ENAMETOOLONG;
-        if (!s3_prefix_exists(s3_dir)) {
-            if (fuse_path && !strcmp(fuse_path, "/")) return 0;
-            return -ENOENT;
-        }
+        int rc = s3_prefix_stat(s3_dir);
+        if (rc == -ENOENT && !strcmp(fuse_path, "/")) return 0;
+        if (rc) return rc;
         if (lstat(local, &st) == 0 && !S_ISDIR(st.st_mode)) {
             (void)remove(local);
         }
@@ -453,6 +470,7 @@ static void config_defaults(config_t *c) {
     memset(c, 0, sizeof(*c));
     c->s3_path_style = true;
     c->download_retries = 5;
+    c->transfer_workers = 4;
     snprintf(c->cachepath, sizeof(c->cachepath), "/tmp/bucketfs");
     snprintf(c->lastuploadfile, sizeof(c->lastuploadfile), ".exitcode");
 }
@@ -596,7 +614,16 @@ static int load_config_all(const char *file, config_list *out) {
             snprintf(cur->cfg.aws_secret_access_key, sizeof(cur->cfg.aws_secret_access_key), "%s", v);
         else if (!strcmp(k, "download_retries"))
             cur->cfg.download_retries = atoi(v);
-        else if (!strcmp(k, "s3PathStyleAccess")) {
+        else if (!strcmp(k, "transfer_workers")) {
+            char *end;
+            long workers = strtol(v, &end, 10);
+            if (*end || workers < 1 || workers > MAX_TRANSFER_WORKERS) {
+                log_warn("transfer_workers must be between 1 and %d", MAX_TRANSFER_WORKERS);
+                fclose(f);
+                return -EINVAL;
+            }
+            cur->cfg.transfer_workers = (int)workers;
+        } else if (!strcmp(k, "s3PathStyleAccess")) {
             if (!strcmp(v, "false") || !strcmp(v, "0") || !strcmp(v, "no")) cur->cfg.s3_path_style = false;
             else cur->cfg.s3_path_style = true;
         }
@@ -975,7 +1002,7 @@ static int s3_signed_request(const s3_request *req, s3_response *resp) {
     int rc = make_s3_target(req->key, &target);
     if (rc != 0) return rc;
 
-    CURL *curl = curl_easy_init();
+    CURL *curl = G_transfer_curl ? G_transfer_curl : curl_easy_init();
     struct curl_slist *headers = NULL;
     char *auth = NULL, *request_target = NULL;
     range_reader reader = {0};
@@ -1027,6 +1054,8 @@ static int s3_signed_request(const s3_request *req, s3_response *resp) {
         SETOPT(CURLOPT_READDATA, &reader);
         SETOPT(CURLOPT_INFILESIZE_LARGE, (curl_off_t)reader.range.size);
     } else if (!strcmp(req->method, "POST")) {
+        /* Avoid a transparent replay on a stale connection for create/complete. */
+        SETOPT(CURLOPT_FRESH_CONNECT, 1L);
         SETOPT(CURLOPT_POSTFIELDS, req->xml ? req->xml->data : "");
         SETOPT(CURLOPT_POSTFIELDSIZE_LARGE, req->xml ? (curl_off_t)req->xml->len : (curl_off_t)0);
     } else if (req->abort_upload) {
@@ -1055,7 +1084,9 @@ static int s3_signed_request(const s3_request *req, s3_response *resp) {
     else if (!req->abort_upload && transfer_cancelled()) rc = -EINTR;
 
 done:
-    if (curl) curl_easy_cleanup(curl);
+    /* Drop all request pointers but retain this worker's connection cache. */
+    if (G_transfer_curl) curl_easy_reset(curl);
+    else if (curl) curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
     free(auth);
     free(request_target);
@@ -1267,7 +1298,8 @@ static int s3_object_stat(const char *s3_path, long long *size_out) {
     if (rc != 0) return rc;
     if (response.status == 404) return -ENOENT;
     if (response.status != 200) return -EIO;
-    if (size_out) *size_out = response.content_length >= 0 ? (long long)response.content_length : 0;
+    if (response.content_length < 0) return -EIO;
+    if (size_out) *size_out = (long long)response.content_length;
     return 0;
 }
 
@@ -1299,13 +1331,39 @@ done:
     return rc;
 }
 
-static bool s3_prefix_exists(const char *s3_prefix) {
+static int s3_prefix_stat(const char *s3_prefix) {
     char key_prefix[PATH_MAX];
-    if (s3_key_from_path(s3_prefix, key_prefix, sizeof(key_prefix)) != 0) return false;
+    if (s3_key_from_path(s3_prefix, key_prefix, sizeof(key_prefix)) != 0) return -EINVAL;
     s3_xml xml = { .kind = S3_LIST };
-    bool found = s3_list_page(key_prefix, NULL, NULL, true, &xml) == 0 && xml.key_count > 0;
+    int rc = s3_list_page(key_prefix, NULL, NULL, true, &xml);
+    if (!rc && !xml.key_count) rc = xml.truncated ? -EBADMSG : -ENOENT;
+    if (!rc && strncmp(xml.keys[0], key_prefix, strlen(key_prefix))) rc = -EBADMSG;
     free_s3_xml(&xml);
-    return found;
+    return rc;
+}
+
+/* Cap provider-controlled pagination. Store fixed-size fingerprints rather
+ * than opaque tokens. A repeated first key also catches an endpoint that
+ * replays a page under fresh tokens, without assuming lexicographic order. */
+#ifndef S3_MAX_LIST_PAGES
+#define S3_MAX_LIST_PAGES 65536
+#endif
+
+static int compare_digest(const void *a, const void *b) {
+    return memcmp(a, b, SHA256_DIGEST_LENGTH);
+}
+
+static int remember_page_field(void **tree, const char *value) {
+    unsigned char *digest = malloc(SHA256_DIGEST_LENGTH);
+    if (!digest) return -ENOMEM;
+    if (!SHA256((const unsigned char *)value, strlen(value), digest)) {
+        free(digest);
+        return -EIO;
+    }
+    void **entry = tsearch(digest, tree, compare_digest);
+    if (entry && *entry == digest) return 0;
+    free(digest);
+    return entry ? -EBADMSG : -ENOMEM;
 }
 
 static int s3_list_prefix_impl(const char *fuse_path, const char *delimiter,
@@ -1313,11 +1371,18 @@ static int s3_list_prefix_impl(const char *fuse_path, const char *delimiter,
     char prefix[PATH_MAX];
     if (s3_key_from_path(fuse_path, prefix, sizeof(prefix)) != 0) return -EINVAL;
     char *token = NULL;
+    void *tokens = NULL, *first_keys = NULL;
+    size_t pages = 0;
     int rc;
     do {
         s3_xml xml = { .kind = S3_LIST };
         rc = s3_list_page(prefix, delimiter, token, false, &xml);
-        if (rc == 0 && xml.truncated && token && !strcmp(token, xml.token)) rc = -EBADMSG;
+        pages++;
+        if (!rc && xml.truncated && !xml.key_count) rc = -EBADMSG;
+        if (!rc && xml.truncated && pages >= S3_MAX_LIST_PAGES) rc = -EOVERFLOW;
+        if (!rc && xml.truncated) rc = remember_page_field(&tokens, xml.token);
+        if (!rc && (token || xml.truncated) && xml.key_count)
+            rc = remember_page_field(&first_keys, xml.keys[0]);
         for (size_t i = 0; rc == 0 && i < xml.key_count; i++) {
             const char *key = xml.keys[i];
             char abs[PATH_MAX];
@@ -1337,6 +1402,8 @@ static int s3_list_prefix_impl(const char *fuse_path, const char *delimiter,
         }
         free_s3_xml(&xml);
     } while (token);
+    tdestroy(tokens, free);
+    tdestroy(first_keys, free);
     return rc;
 }
 
@@ -1376,6 +1443,7 @@ static int s3_download(const char *s3_path, const char *local, file_fingerprint 
         }
         EVP_MD_CTX_free(sink.digest);
         if (fclose(file) != 0) rc = -EIO;
+        if (G_transfer_curl && transfer_cancelled()) rc = -EINTR;
         if (rc == 0 && response.status == 200) {
             if (rename(tmp, local) == 0) return 0;
             rc = -errno;
@@ -1642,15 +1710,16 @@ static int populate_placeholders(const char *fuse_path) {
     char s3_dir[PATH_MAX];
     if (s3_dir_from_fuse(fuse_path, s3_dir, sizeof(s3_dir)) != 0) return -ENAMETOOLONG;
     if (dir_cache_has(ctx, s3_dir)) return 0;
-    if (strcmp(fuse_path, "/") != 0 && !s3_prefix_exists(s3_dir)) {
-        return -ENOENT;
+    if (strcmp(fuse_path, "/") != 0) {
+        int rc = s3_prefix_stat(s3_dir);
+        if (rc) return rc;
     }
     char local_dir[PATH_MAX];
     if (local_path(fuse_path, local_dir) != 0) return -ENAMETOOLONG;
     int rc = mkdir_p(local_dir);
     if (rc != 0) return rc;
     rc = s3_list_children(s3_dir, placeholder_one, NULL);
-    if (rc == 0) dir_cache_add(ctx, s3_dir);
+    if (rc == 0) rc = dir_cache_add(ctx, s3_dir);
     return rc;
 }
 
@@ -1662,7 +1731,18 @@ static int compare_baseline_keys(const void *a, const void *b) {
     return strcmp(((const baseline_entry *)a)->key, ((const baseline_entry *)b)->key);
 }
 
-static int record_baseline(bucket_ctx *ctx, const char *key, const file_fingerprint *content) {
+/* Collect keys in the baseline itself. Finish pagination and all directory
+ * creation before sharing the sorted, fixed-size array with workers. */
+static int plan_download(const char *path, void *arg) {
+    bucket_ctx *ctx = arg;
+    if (termination_requested()) return -EINTR;
+    char key[PATH_MAX], local[PATH_MAX];
+    int rc = s3_key_from_path(path, key, sizeof(key));
+    if (rc != 0 || !*key) return -EINVAL;
+    if (local_path(key, local) != 0) return -ENAMETOOLONG;
+    if (key[strlen(key) - 1] == '/') return mkdir_p(local);
+    rc = ensure_parent(local);
+    if (rc != 0) return rc;
     if (ctx->baseline_len == ctx->baseline_cap) {
         size_t cap = ctx->baseline_cap ? ctx->baseline_cap * 2 : 64;
         if (cap <= ctx->baseline_len || cap > SIZE_MAX / sizeof(*ctx->baseline)) return -ENOMEM;
@@ -1673,29 +1753,96 @@ static int record_baseline(bucket_ctx *ctx, const char *key, const file_fingerpr
     }
     char *copy = strdup(key);
     if (!copy) return -ENOMEM;
-    ctx->baseline[ctx->baseline_len++] = (baseline_entry){ .key = copy, .content = *content };
+    ctx->baseline[ctx->baseline_len++] = (baseline_entry){ .key = copy, .content.size = -1 };
     return 0;
 }
 
-static int prefetch_one(const char *path, void *arg) {
-    bucket_ctx *ctx = arg;
-    char fuse_path[PATH_MAX], local[PATH_MAX];
-    fuse_path_from_s3(path, fuse_path, sizeof(fuse_path));
-    if (local_path(fuse_path, local) != 0) return -ENAMETOOLONG;
-    size_t n = strlen(path);
-    if (n > 0 && path[n - 1] == '/') return mkdir_p(local);
+/* Each call claims and processes at most one file. Zero means exhausted,
+ * negative means fail the workdir and cancel its other in-flight requests. */
+typedef struct {
+    bucket_ctx *ctx;
+    int (*next)(void *);
+    void *state;
+    atomic_bool stop;
+} transfer_pool;
 
-    char key[PATH_MAX];
-    int rc = s3_key_from_path(path, key, sizeof(key));
+static void *transfer_worker(void *arg) {
+    transfer_pool *pool = arg;
+    bucket_ctx *previous = G_active_ctx;
+    G_active_ctx = pool->ctx;
+    G_transfer_stop = &pool->stop;
+    G_transfer_curl = curl_easy_init();
+    if (!G_transfer_curl) atomic_store(&pool->stop, true);
+    while (!transfer_cancelled()) {
+        int rc = pool->next(pool->state);
+        if (rc < 0) atomic_store(&pool->stop, true);
+        if (rc <= 0) break;
+    }
+    if (G_transfer_curl) curl_easy_cleanup(G_transfer_curl);
+    G_transfer_curl = NULL;
+    G_transfer_stop = NULL;
+    G_active_ctx = previous;
+    return NULL;
+}
+
+/* Buckets and phases run sequentially. Count the caller toward the limit. */
+static int run_transfers(bucket_ctx *ctx, size_t limit, int (*next)(void *), void *state) {
+    transfer_pool pool = { .ctx = ctx, .next = next, .state = state, .stop = false };
+    pthread_t threads[MAX_TRANSFER_WORKERS - 1];
+    size_t started = 0;
+    if (termination_requested()) return -EINTR;
+    while (started + 1 < limit && !atomic_load(&pool.stop)) {
+        int err = pthread_create(&threads[started], NULL, transfer_worker, &pool);
+        if (err) {
+            atomic_store(&pool.stop, true);
+            log_warn("cannot start transfer worker: %s", strerror(err));
+            break;
+        }
+        started++;
+    }
+    if (!atomic_load(&pool.stop)) transfer_worker(&pool);
+    for (size_t i = 0; i < started; i++) {
+        /* No mounts exist in either phase. Never release shared storage or
+         * proceed to publication if a worker's lifetime is uncertain. */
+        int err = pthread_join(threads[i], NULL);
+        if (err) {
+            log_warn("cannot join transfer worker: %s", strerror(err));
+            _exit(1);
+        }
+    }
+    if (termination_requested()) return -EINTR;
+    return atomic_load(&pool.stop) ? -EIO : 0;
+}
+
+static int download_next(void *arg) {
+    bucket_ctx *ctx = current_ctx();
+    atomic_size_t *next = arg;
+    size_t i = atomic_fetch_add(next, 1);
+    if (i >= ctx->baseline_len) return 0;
+    baseline_entry *entry = &ctx->baseline[i];
+    char path[PATH_MAX], local[PATH_MAX];
+    int rc = append_path(ctx->cfg.mount, entry->key, path, sizeof(path));
+    if (!rc) rc = local_path(entry->key, local);
+    if (!rc) rc = s3_download(path, local, &entry->content);
+    if (rc != 0) {
+        log_warn("prefetch failed %s rc=%d", entry->key, rc);
+        return -EIO;
+    }
+    return 1;
+}
+
+static int download_workdir(bucket_ctx *ctx) {
+    if (!ctx->baseline_len) return 0;
+    atomic_size_t next = 0;
+    size_t limit = (size_t)ctx->cfg.transfer_workers;
+    if (limit > ctx->baseline_len) limit = ctx->baseline_len;
+    int rc = run_transfers(ctx, limit, download_next, &next);
     if (rc != 0) return rc;
-    rc = ensure_parent(local);
-    if (rc != 0) return rc;
-    file_fingerprint content;
-    rc = s3_download(path, local, &content);
-    if (rc == 0) rc = record_baseline(ctx, key, &content);
-    if (rc == 0) ctx->prepared_bytes += (uint64_t)content.size;
-    if (rc != 0) log_warn("prefetch failed %s rc=%d", path, rc);
-    return rc;
+    for (size_t i = 0; i < ctx->baseline_len; i++) {
+        if (ctx->baseline[i].content.size < 0) return -EIO;
+        ctx->prepared_bytes += (uint64_t)ctx->baseline[i].content.size;
+    }
+    return 0;
 }
 
 static int prefetch_workdir(void) {
@@ -1711,14 +1858,22 @@ static int prefetch_workdir(void) {
     int rc = mkdir_p(local_dir);
     if (rc != 0) return rc;
     bucket_ctx *ctx = current_ctx();
-    rc = s3_list_prefix(s3_dir, prefetch_one, ctx);
+    rc = s3_list_prefix(s3_dir, plan_download, ctx);
     if (rc != 0) return rc;
     if (ctx->baseline_len > 1) {
         qsort(ctx->baseline, ctx->baseline_len, sizeof(*ctx->baseline), compare_baseline_keys);
-        for (size_t i = 1; i < ctx->baseline_len; i++) {
-            if (!compare_baseline_keys(&ctx->baseline[i - 1], &ctx->baseline[i])) return -EBADMSG;
-        }
     }
+    for (size_t i = 0; i < ctx->baseline_len; i++) {
+        if (termination_requested()) return -EINTR;
+        if (i && !compare_baseline_keys(&ctx->baseline[i - 1], &ctx->baseline[i])) return -EBADMSG;
+        /* A file that is also a directory prefix cannot be projected. */
+        char local[PATH_MAX];
+        struct stat st;
+        if (local_path(ctx->baseline[i].key, local) != 0 ||
+            lstat(local, &st) == 0 || errno != ENOENT) return -EINVAL;
+    }
+    rc = download_workdir(ctx);
+    if (rc != 0) return rc;
     log_info("workdir prefetch finished: %zu files, %" PRIu64 " bytes, %" PRId64 " ms",
              ctx->baseline_len, ctx->prepared_bytes, monotonic_ms() - started);
     return 0;
@@ -1754,7 +1909,8 @@ static int fs_getattr(const char *path, struct stat *st,
             if (s3_path_from_fuse(path, s3_abs, sizeof(s3_abs)) != 0) return -ENAMETOOLONG;
             long long size = 0;
             int stat_rc = s3_object_stat(s3_abs, &size);
-            if (stat_rc == 0) st->st_size = size;
+            if (stat_rc) return stat_rc;
+            st->st_size = size;
         }
         return 0;
     }
@@ -1777,37 +1933,12 @@ static int fs_getattr(const char *path, struct stat *st,
     char s3_prefix[PATH_MAX];
     if (s3_dir_from_fuse(path, s3_prefix, sizeof(s3_prefix)) != 0) return -ENAMETOOLONG;
 
-    if (s3_prefix_exists(s3_prefix)) {
-        memset(st, 0, sizeof(*st));
-        st->st_mode = S_IFDIR | 0755;
-        st->st_nlink = 2;
-        return 0;
-    }
-
-    return -ENOENT;
-}
-
-typedef struct {
-    char **seen;
-    size_t seen_len;
-    size_t seen_cap;
-    void *buf;
-    fuse_fill_dir_t filler;
-} readdir_ctx;
-
-static int seen_add(readdir_ctx *ctx, const char *name) {
-    for (size_t i = 0; i < ctx->seen_len; i++) {
-        if (!strcmp(ctx->seen[i], name)) return 0;
-    }
-    if (ctx->seen_len == ctx->seen_cap) {
-        size_t cap = ctx->seen_cap ? ctx->seen_cap * 2 : 64;
-        char **p = realloc(ctx->seen, cap * sizeof(char*));
-        if (!p) return -ENOMEM;
-        ctx->seen = p;
-        ctx->seen_cap = cap;
-    }
-    ctx->seen[ctx->seen_len++] = strdup(name);
-    return 1;
+    int rc = s3_prefix_stat(s3_prefix);
+    if (rc) return rc;
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFDIR | 0755;
+    st->st_nlink = 2;
+    return 0;
 }
 
 static int fs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
@@ -1819,39 +1950,21 @@ static int fs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
         return -EINVAL;
     }
 
-    filler(buf, ".", NULL, 0, 0);
-    filler(buf, "..", NULL, 0, 0);
-
-    readdir_ctx ctx = {
-        .buf = buf,
-        .filler = filler,
-    };
-    int rc = 0;
-
-    if (!is_in_workdir(path)) {
-        rc = populate_placeholders(path);
-        if (rc != 0) return rc;
-    }
-
+    int rc = populate_placeholders(path);
+    if (rc) return rc;
     char local_dir[PATH_MAX];
     if (local_path(path, local_dir) != 0) return -ENAMETOOLONG;
     DIR *d = opendir(local_dir);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            if (seen_add(&ctx, e->d_name) == 1) {
-                ctx.filler(ctx.buf, e->d_name, NULL, 0, 0);
-            }
-        }
-        closedir(d);
-    } else if (errno == ENOTDIR) {
-        rc = -ENOTDIR;
+    if (!d) return -errno;
+    /* A single native directory stream already contains unique names,
+     * including dot entries. No second allocation per entry is needed. */
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) { rc = -errno; break; }
+        if (filler(buf, e->d_name, NULL, 0, 0)) { rc = -ENOMEM; break; }
     }
-
-    for (size_t i = 0; i < ctx.seen_len; i++) free(ctx.seen[i]);
-    free(ctx.seen);
-
+    if (closedir(d) && !rc) rc = -errno;
     return rc;
 }
 
@@ -1990,7 +2103,7 @@ typedef struct {
 typedef struct {
     unsigned long id, parent, shared, master;
     bool propagates, readonly;
-    char device[32], root[PATH_MAX], type[64];
+    char device[32], root[PATH_MAX], type[64], source[96];
 } mount_record;
 
 static mount_record G_data_mount, G_export_mount;
@@ -2058,8 +2171,8 @@ static int clear_scratch(int fd) {
 }
 
 /* Inspect mount ownership without looking up paths inside a FUSE mount. */
-static int read_mount_info(const char *path, unsigned long *id, bool descendants,
-                           mount_record *record) {
+static int mount_records(const char *path, unsigned long *id, bool descendants,
+                         mount_record *record, mount_record *second) {
     FILE *file = fopen("/proc/self/mountinfo", "re");
     if (!file) return -1;
     char *line = NULL;
@@ -2091,6 +2204,7 @@ static int read_mount_info(const char *path, unsigned long *id, bool descendants
             (descendants && !strncmp(field, path, path_len) && field[path_len] == '/')) {
             if (id) *id = mount_id;
             if (record) {
+                if (count == 1 && second) record = second;
                 char *options = strtok_r(NULL, " ", &state);
                 if (!options) { count = -1; break; }
                 *record = (mount_record){
@@ -2114,14 +2228,22 @@ static int read_mount_info(const char *path, unsigned long *id, bool descendants
                 strcpy(record->device, device);
                 strcpy(record->root, root);
                 strcpy(record->type, type);
+                char *source = strtok_r(NULL, " ", &state);
+                if (!source) { count = -1; break; }
+                snprintf(record->source, sizeof(record->source), "%s", source);
             }
             count++;
         }
     }
-    if (ferror(file)) count = -1;
+    if (ferror(file) || !feof(file)) count = -1;
     free(line);
     fclose(file);
     return count;
+}
+
+static int read_mount_info(const char *path, unsigned long *id, bool descendants,
+                           mount_record *record) {
+    return mount_records(path, id, descendants, record, NULL);
 }
 
 static int mount_info(const char *path, unsigned long *id, bool descendants) {
@@ -2142,7 +2264,7 @@ static bool sidecar_disk_is_private(void) {
            same_mount(&disk, &G_data_mount) && !disk.readonly && private_data_mount(&disk);
 }
 
-static int make_sidecar_disk_private(void) {
+static int verify_pod_volumes(bool restart) {
     const char *uid = getenv("POD_UID");
     const char *valid = "0123456789abcdef-";
     char suffix[128];
@@ -2156,7 +2278,7 @@ static int make_sidecar_disk_private(void) {
     if (read_mount_info(SIDECAR_DATA, NULL, false, &disk) != 1 ||
         read_mount_info(SIDECAR_EXPORT, NULL, false, &G_export_mount) != 1 ||
         mount_info(SIDECAR_DATA, NULL, true) != 1 ||
-        mount_info(SIDECAR_EXPORT, NULL, true) != 1 ||
+        (!restart && mount_info(SIDECAR_EXPORT, NULL, true) != 1) ||
         !G_export_mount.shared || G_export_mount.readonly ||
         strcmp(G_export_mount.type, "tmpfs") || disk.readonly ||
         (strcmp(disk.type, "ext4") && strcmp(disk.type, "xfs"))) return -1;
@@ -2170,6 +2292,8 @@ static int make_sidecar_disk_private(void) {
     if (strcmp(G_export_mount.root, "/") &&
         (length < tail || strcmp(G_export_mount.root + length - tail, suffix))) return -1;
     G_data_mount = disk;
+    /* A replacement driver never exports anything or changes propagation. */
+    if (restart) return 0;
     if (mount(NULL, SIDECAR_DATA, NULL, MS_PRIVATE, NULL) != 0 || !sidecar_disk_is_private())
         return -1;
     log_info("phase: verified private Pod disk mount");
@@ -2350,10 +2474,10 @@ static int initialize_buckets(bucket_runtime *rts, const config_list *list,
         rt->stop_fd = stop_fd;
         rt->failed_fd = failed_fd;
         rt->ready_fd = ready_fd;
-        dir_cache_init(&rt->ctx);
     }
     for (size_t i = 0; i < list->len; i++) {
         bucket_runtime *rt = &rts[i];
+        if (dir_cache_init(&rt->ctx)) return -1;
         const char *export = G_shared_namespace ? SIDECAR_EXPORT : "";
         const config_t *c = &rt->ctx.cfg;
         int n = snprintf(rt->mount_path, sizeof(rt->mount_path), "%s%s", export, c->mount);
@@ -2470,11 +2594,119 @@ static void *fuse_thread_main(void *arg) {
     return NULL;
 }
 
-static int mount_bucket_fuse(bucket_runtime *rt, int ready_fd, int failed_fd) {
+/* One generation per Pod. Only the privileged driver can write started/.
+ * Never persist credentials or use mount IDs outside their original namespace. */
+#define PEERS SIDECAR_EXPORT "/.bucketfs+"
+#define OWNER SIDECAR_GATE "/started"
+#define PLAN OWNER "/plan"
+enum layer { ABSENT, BUCKET, PEER, NATIVE };
+typedef struct {
+    char bucket[256], relative[PATH_MAX];
+    ino_t inode;
+    unsigned long fuse_group, native_group;
+    enum layer layer;
+} export_item;
+
+static struct {
+    char uid[37], device[32], root[PATH_MAX], disk[PATH_MAX], disk_device[32];
+    unsigned long shared;
+    uint64_t nonce;
+    size_t count;
+} generation;
+static export_item *exports;
+
+/* Both the foreground daemon and the short-lived helper retain this
+ * descriptor until process exit. Never replace the locked directory. */
+static int lock_generation(void) {
+    struct stat st;
+    int fd = open(OWNER, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && !fstat(fd, &st) && !st.st_uid && !(st.st_mode & 0077) &&
+        !flock(fd, LOCK_EX | LOCK_NB)) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+static bool same_generation(void) {
+    mount_record root, disk;
+    return !memcmp(generation.uid, getenv("POD_UID"), sizeof(generation.uid)) &&
+           !memcmp(generation.disk_device, G_data_mount.device, sizeof(generation.disk_device)) &&
+           !memcmp(generation.disk, G_data_mount.root, sizeof(generation.disk)) &&
+           read_mount_info(SIDECAR_DATA, NULL, false, &disk) == 1 &&
+           same_mount(&disk, &G_data_mount) && !disk.readonly &&
+           (!G_shared_namespace || private_data_mount(&disk)) &&
+           read_mount_info(SIDECAR_EXPORT, NULL, false, &root) == 1 &&
+           same_mount(&root, &G_export_mount) && !root.readonly && !strcmp(root.type, "tmpfs") &&
+           !memcmp(generation.device, root.device, sizeof(generation.device)) &&
+           !memcmp(generation.root, root.root, sizeof(generation.root)) &&
+           root.shared == generation.shared && root.shared && generation.nonce;
+}
+
+static int save_plan(void) {
+    int fd = open(PLAN ".new", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    FILE *file = fdopen(fd, "w");
+    if (!file) { close(fd); return -1; }
+    bool ok = fwrite(&generation, sizeof(generation), 1, file) == 1 &&
+              fwrite(exports, sizeof(*exports), generation.count, file) == generation.count;
+    if (fclose(file) || !ok) return -1;
+    return rename(PLAN ".new", PLAN);
+}
+
+static int plan_exports(bucket_runtime *rts, size_t count) {
+    if (mkdir(PEERS, 0700) || !count ||
+        getrandom(&generation.nonce, sizeof(generation.nonce), 0) != sizeof(generation.nonce))
+        return -1;
+    strcpy(generation.uid, getenv("POD_UID"));
+    strcpy(generation.device, G_export_mount.device);
+    strcpy(generation.root, G_export_mount.root);
+    strcpy(generation.disk, G_data_mount.root);
+    strcpy(generation.disk_device, G_data_mount.device);
+    generation.shared = G_export_mount.shared;
+    generation.count = count;
+    exports = calloc(count, sizeof(*exports));
+    if (!exports || !same_generation()) return -1;
+    for (size_t i = 0; i < count; i++) {
+        const config_t *c = &rts[i].ctx.cfg;
+        export_item *e = &exports[i];
+        strcpy(e->bucket, c->bucket);
+        if (!*c->workdir) continue;
+        strcpy(e->relative, c->workdir + strlen(c->mount) + 1);
+        struct stat st;
+        if (fstatat(rts[i].cache_fd, e->relative, &st, AT_SYMLINK_NOFOLLOW) ||
+            !S_ISDIR(st.st_mode)) return -1;
+        e->inode = st.st_ino;
+    }
+    return save_plan();
+}
+
+static void fuse_source(char name[64], size_t index) {
+    snprintf(name, 64, "bucketfs-%016" PRIx64 "-%zu", generation.nonce, index);
+}
+
+static int project_peer(const bucket_runtime *rt) {
+    char slot[PATH_MAX];
+    snprintf(slot, sizeof(slot), PEERS "/%s", rt->ctx.cfg.bucket);
+    /* A shared peer of the covered FUSE directory receives the SAME bind
+     * event at its root. A second independent bind of the data cannot do this. */
+    if (mkdir(slot, 0700) || mount(rt->bind_path, slot, NULL, MS_BIND, NULL)) return -1;
+    mount_record fuse, peer;
+    return read_mount_info(rt->mount_path, NULL, false, &fuse) == 1 &&
+           read_mount_info(slot, NULL, false, &peer) == 1 &&
+           fuse.id == rt->fuse_id && fuse.shared && peer.shared == fuse.shared &&
+           peer.parent == G_export_mount.id && !strcmp(peer.device, fuse.device) &&
+           !strcmp(peer.root, rt->bind_path + strlen(rt->mount_path)) ? 0 : -1;
+}
+
+static int mount_bucket_fuse(bucket_runtime *rt, int ready_fd, int failed_fd, size_t index) {
     const char *path = rt->mount_path;
-    const char *options = G_shared_namespace ?
-        "-oro,nosuid,nodev,noexec,allow_other,default_permissions,fsname=bucketfs,subtype=bucketfs" :
-        "-oro,fsname=bucketfs,subtype=bucketfs";
+    char shared_options[192], source[64];
+    const char *options = "-oro,fsname=bucketfs,subtype=bucketfs";
+    if (G_shared_namespace) {
+        fuse_source(source, index);
+        snprintf(shared_options, sizeof(shared_options),
+                 "-oro,nosuid,nodev,noexec,allow_other,default_permissions,fsname=%s,subtype=bucketfs", source);
+        options = shared_options;
+    }
     struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
     if (fuse_opt_add_arg(&args, G_progname) == 0 &&
         fuse_opt_add_arg(&args, options) == 0)
@@ -2514,6 +2746,7 @@ static int mount_bucket_workdir(bucket_runtime *rt) {
     int rc = local_path(c->workdir + strlen(c->mount), local);
     G_active_ctx = NULL;
     if (rc != 0 || mount_info(rt->bind_path, NULL, true) != 0 ||
+        (G_shared_namespace && project_peer(rt) != 0) ||
         mount(local, rt->bind_path, NULL, MS_BIND, NULL) != 0) return -1;
     rt->bind_mounted = true;
     if (mount_info(rt->bind_path, &rt->bind_id, false) != 1) return -1;
@@ -2524,6 +2757,20 @@ static int mount_bucket_workdir(bucket_runtime *rt) {
 static bool owns_mount(const char *path, unsigned long expected) {
     unsigned long id = 0;
     return mount_info(path, &id, false) == 1 && id == expected;
+}
+
+/* Local IDs remain binding even before readiness. A replacement driver
+ * has no local IDs and validates the persisted generation graph instead. */
+static bool original_mounts(const bucket_runtime *rts, size_t count, bool complete) {
+    if (!rts) return !complete;
+    for (size_t i = 0; i < count; i++) {
+        const bucket_runtime *rt = &rts[i];
+        if ((complete || rt->fuse_mounted) && !owns_mount(rt->mount_path, rt->fuse_id))
+            return false;
+        if ((rt->bind_mounted || (complete && *rt->ctx.cfg.workdir)) &&
+            !owns_mount(rt->bind_path, rt->bind_id)) return false;
+    }
+    return true;
 }
 
 /* A lazily detached writable mount can still have users. Keep its backing
@@ -2540,118 +2787,85 @@ static int retire_busy_cache(const bucket_runtime *rt) {
     return 0;
 }
 
-static int quiesce(bucket_runtime *rts, size_t count, int stop_write, bool unmount_allowed) {
-    int rc = unmount_allowed ? 0 : -1;
-    for (size_t i = count; i-- > 0;) {
-        bucket_runtime *rt = &rts[i];
-        if (!rt->bind_mounted || !unmount_allowed) continue;
-        const char *path = rt->bind_path;
-        if (!owns_mount(path, rt->bind_id)) {
-            log_warn("cannot verify owned bind mount at %s", path);
-            rc = -1;
-            continue;
-        }
-        if (umount2(path, G_shared_namespace ? UMOUNT_NOFOLLOW : 0) != 0) {
-            log_warn("cannot quiesce %s: %s", path, strerror(errno));
-            rc = -1;
-            if (G_shared_namespace || !owns_mount(path, rt->bind_id) || retire_busy_cache(rt) != 0 ||
-                umount2(path, MNT_DETACH) != 0) continue;
-        }
-        if (mount_info(path, NULL, true) != 0) {
-            log_warn("mounts remain under workdir %s", path);
-            rc = -1;
-            continue;
-        }
-        rt->bind_mounted = false;
-        log_info("phase: native workdir unmounted: %s", path);
-    }
-    bool unsafe_binds = G_shared_namespace && rc != 0;
-    atomic_store(&G_stop_workers, true);
-    close(stop_write);
-    for (size_t i = count; i-- > 0;) {
-        if (rts[i].thread_started) pthread_join(rts[i].thread, NULL);
-    }
-    for (size_t i = count; i-- > 0;) {
-        bucket_runtime *rt = &rts[i];
-        if (!rt->fuse) continue;
-        if (rt->fuse_mounted) {
-            const char *path = rt->mount_path;
-            if (unsafe_binds || rt->bind_mounted ||
-                !owns_mount(path, rt->fuse_id) ||
-                (G_shared_namespace && mount_info(path, NULL, true) != 1)) {
-                log_warn("cannot release owned FUSE mount at %s", path);
-                rc = -1;
-            } else if (G_shared_namespace) {
-                /* Close the session before synchronous unmount. No lazy detach. */
-                fuse_destroy(rt->fuse);
-                rt->fuse = NULL;
-                if (!owns_mount(path, rt->fuse_id) || umount2(path, UMOUNT_NOFOLLOW) != 0 ||
-                    mount_info(path, NULL, true) != 0) {
-                    log_warn("strict FUSE unmount failed at %s", path);
-                    rc = -1;
-                } else log_info("phase: FUSE unmounted: %s", path);
-            } else {
-                /* libfuse closes its session fd before unmounting, which avoids
-                 * synchronous unmount waiting on the stopped request loop. */
-                fuse_unmount(rt->fuse);
-                if (mount_info(path, NULL, true) != 0) {
-                    log_warn("mounts remain under bucket %s", path);
-                    rc = -1;
-                }
-            }
-        }
-        if (rt->fuse) fuse_destroy(rt->fuse);
-    }
-    return rc;
+static int describe_mount(FILE *out, const char *kind, const char *path, const mount_record *m) {
+    if (!m->shared || m->master || m->propagates) return -1;
+    if (out && fprintf(out, "%s %s %s %s %lu\n", kind, path, m->device, m->root, m->shared) < 0)
+        return -1;
+    return 0;
 }
 
-static bool check_export(mount_record *mount) {
-    return read_mount_info(SIDECAR_EXPORT, NULL, false, mount) == 1 &&
-           same_mount(mount, &G_export_mount) && mount->shared == G_export_mount.shared;
-}
-
-static int describe_export(FILE *out, const bucket_runtime *rts, size_t count) {
-    mount_record root, fuse, bind;
-    if (!sidecar_disk_is_private() || !check_export(&root)) return -1;
-    if (fprintf(out, "%s\nroot %s %s %s %lu\n", getenv("POD_UID"),
-                SIDECAR_EXPORT, root.device, root.root, root.shared) < 0) return -1;
-    size_t expected = 1;
-    for (size_t i = 0; i < count; i++) {
-        const bucket_runtime *rt = &rts[i];
-        if (read_mount_info(rt->mount_path, NULL, false, &fuse) != 1 ||
-            fuse.id != rt->fuse_id || fuse.parent != root.id || !fuse.shared ||
-            !fuse.readonly || strcmp(fuse.type, "fuse.bucketfs")) return -1;
-        if (fprintf(out, "fuse %s %s %s %lu\n", rt->mount_path, fuse.device,
-                    fuse.root, fuse.shared) < 0) return -1;
+/* Reconcile a crash at any syscall boundary. Only the root-only slot may
+ * have two layers. Never resolve a workdir pathname through a dead FUSE. */
+static int inspect_export(FILE *out, bool discover, bool complete) {
+    struct stat dir;
+    if (!same_generation() || lstat(PEERS, &dir) || !S_ISDIR(dir.st_mode) ||
+        dir.st_uid || (dir.st_mode & 0777) != 0700 ||
+        describe_mount(out, "root", SIDECAR_EXPORT, &G_export_mount)) return -1;
+    int expected = 1;
+    for (size_t i = 0; i < generation.count; i++) {
+        export_item *e = &exports[i];
+        mount_record fuse, bind, pair[2];
+        char path[PATH_MAX], slot[PATH_MAX], native[PATH_MAX], source[64], root[PATH_MAX];
+        snprintf(path, sizeof(path), SIDECAR_EXPORT "/%s", e->bucket);
+        snprintf(slot, sizeof(slot), PEERS "/%s", e->bucket);
+        fuse_source(source, i);
+        int nf = read_mount_info(path, NULL, false, &fuse);
+        int ns = mount_records(slot, NULL, false, pair, pair + 1);
+        if (nf < 0 || nf > 1 || ns < 0 || ns > 2 || (ns && (!nf || !*e->relative))) return -1;
+        enum layer layer = !nf ? ABSENT : ns == 2 ? NATIVE : ns ? PEER : BUCKET;
+        if ((!discover && layer != e->layer) ||
+            (complete && layer != (*e->relative ? NATIVE : BUCKET))) return -1;
+        e->layer = layer;
+        if (!nf) continue;
+        if (fuse.parent != G_export_mount.id || !fuse.readonly || strcmp(fuse.root, "/") ||
+            strcmp(fuse.type, "fuse.bucketfs") || strcmp(fuse.source, source) ||
+            (e->fuse_group && fuse.shared != e->fuse_group) ||
+            describe_mount(out, "fuse", path, &fuse)) return -1;
+        e->fuse_group = fuse.shared;
         expected++;
-        if (!rt->bind_mounted) continue;
-        char source[PATH_MAX];
-        int n = snprintf(source, sizeof(source), "%s/cache/.%s%s", G_data_mount.root,
-                         rt->ctx.cfg.bucket, rt->ctx.cfg.workdir + strlen(rt->ctx.cfg.mount));
-        if (n < 0 || (size_t)n >= sizeof(source) ||
-            read_mount_info(rt->bind_path, NULL, false, &bind) != 1 ||
-            bind.id != rt->bind_id || bind.parent != fuse.id || !bind.shared || bind.readonly ||
-            bind.shared == root.shared || bind.shared == fuse.shared ||
-            strcmp(bind.type, G_data_mount.type) || strcmp(bind.device, G_data_mount.device) ||
-            strcmp(bind.root, source)) return -1;
-        if (fprintf(out, "native %s %s %s %lu\n", rt->bind_path, bind.device,
-                    bind.root, bind.shared) < 0) return -1;
+        if (!ns) continue;
+        int p = ns == 2 && pair[1].parent == G_export_mount.id;
+        mount_record *peer = &pair[p], *cover = &pair[1-p];
+        if (peer->parent != G_export_mount.id || peer->shared != fuse.shared ||
+            !peer->readonly || strcmp(peer->type, fuse.type) || strcmp(peer->source, source) ||
+            strcmp(peer->device, fuse.device) || peer->root[0] != '/' ||
+            strcmp(peer->root + 1, e->relative) || describe_mount(out, "peer", slot, peer))
+            return -1;
         expected++;
+        if (ns == 1) continue;
+        int n = snprintf(root, sizeof(root), "%s/cache/.%s/%s", G_data_mount.root,
+                         e->bucket, e->relative);
+        struct stat st;
+        if (n < 0 || (size_t)n >= sizeof(root) ||
+            append_path(path, e->relative, native, sizeof(native)) ||
+            read_mount_info(native, NULL, false, &bind) != 1 ||
+            bind.parent != fuse.id || cover->parent != peer->id ||
+            bind.shared == fuse.shared || bind.shared == G_export_mount.shared ||
+            (e->native_group && bind.shared != e->native_group) ||
+            bind.shared != cover->shared || bind.readonly || cover->readonly ||
+            strcmp(bind.type, G_data_mount.type) || strcmp(cover->type, bind.type) ||
+            strcmp(bind.device, G_data_mount.device) || strcmp(cover->device, bind.device) ||
+            strcmp(bind.root, root) || strcmp(cover->root, root) ||
+            describe_mount(out, "native", native, &bind) || describe_mount(out, "cover", slot, cover) ||
+            lstat(slot, &st) || !S_ISDIR(st.st_mode) || st.st_ino != e->inode) return -1;
+        e->native_group = bind.shared;
+        expected += 2;
     }
-    return mount_info(SIDECAR_EXPORT, NULL, true) == (int)expected ? 0 : -1;
+    return mount_info(SIDECAR_EXPORT, NULL, true) == expected ? 0 : -1;
 }
 
-static int sidecar_notice(const char *name, const bucket_runtime *rts, size_t count) {
-    const char *temporary = SIDECAR_GATE "/.notice";
+static int sidecar_notice(const char *name, const char *challenge) {
+    char temporary[] = SIDECAR_GATE "/.notice-XXXXXX";
     char target[128];
     snprintf(target, sizeof(target), "%s/%s", SIDECAR_GATE, name);
-    int fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd = mkstemp(temporary);
     if (fd < 0) return -1;
     FILE *out = fdopen(fd, "w");
     if (!out) { close(fd); unlink(temporary); return -1; }
     int rc = fchmod(fd, 0644);
-    if (rc == 0)
-        rc = rts ? describe_export(out, rts, count) : (fprintf(out, "%s\n", getenv("POD_UID")) < 0 ? -1 : 0);
+    if (fprintf(out, "%s%s%s\n", generation.uid, challenge ? " " : "", challenge ? challenge : "") < 0)
+        rc = -1;
+    if (!rc && (challenge || !strcmp(name, "mounts"))) rc = inspect_export(out, false, !challenge);
     if (fclose(out) != 0) rc = -1;
     if (rc == 0) rc = rename(temporary, target);
     if (rc != 0) unlink(temporary);
@@ -2687,25 +2901,235 @@ static int await_observer(const char *path, int worker_fd) {
 
 static int lock_sidecar_workdir(bool require_seal) {
     const char *gate = SIDECAR_GATE "/writers";
-    int fd = open(gate, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    int fd = open(gate, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0 ||
-        (require_seal && !generation_matches(SIDECAR_GATE "/sealed", 0))) {
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid || (st.st_mode & 0022) ||
+        flock(fd, LOCK_EX | LOCK_NB) != 0 ||
+        (require_seal && (!generation_matches(SIDECAR_GATE "/sealed", 0) ||
+                          !generation_matches(SIDECAR_GATE "/ack/completed", SIDECAR_OBSERVER)))) {
         close(fd);
         return -1;
     }
     return fd;
 }
 
+/* The unprivileged observer checks its own slave view. Require a fresh
+ * response even when the driver restarts halfway through a previous drain. */
+static int confirm_view(void) {
+    uint64_t token;
+    char challenge[18];
+    if (getrandom(&token, sizeof(token), 0) != sizeof(token)) return -1;
+    snprintf(challenge, sizeof(challenge), "%016" PRIx64, token);
+    if (sidecar_notice("check", challenge)) return -1;
+    strcat(challenge, "\n");
+    for (int i = 0; i < 60; i++) {
+        char value[18];
+        struct stat st;
+        int fd = open(SIDECAR_GATE "/ack/checked", O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        if (fd >= 0) {
+            bool match = !fstat(fd, &st) && st.st_uid == SIDECAR_OBSERVER &&
+                S_ISREG(st.st_mode) && read(fd, value, sizeof(value)) == 17 &&
+                !memcmp(value, challenge, 17);
+            close(fd);
+            if (match) return inspect_export(NULL, false, false);
+        }
+        poll(NULL, 0, 100);
+    }
+    return -1;
+}
+
+static int remove_layer(export_item *e, enum layer layer, bool retry) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", layer == BUCKET ? SIDECAR_EXPORT : PEERS, e->bucket);
+    for (int i = 0; ; i++) {
+        if (inspect_export(NULL, false, false)) return -1;
+        if (!umount2(path, UMOUNT_NOFOLLOW)) break;
+        if (!retry || errno != EBUSY || i >= 20) {
+            log_warn("strict unmount refused for %s: %s", path, strerror(errno));
+            return -1;
+        }
+        poll(NULL, 0, 100);
+    }
+    e->layer = layer - 1;
+    if (inspect_export(NULL, false, false)) return -1;
+    log_info("phase: %s unmounted: %s", layer == NATIVE ? "native workdir" :
+             layer == PEER ? "protected FUSE peer" : "FUSE", e->bucket);
+    return 0;
+}
+
+static void stop_fuse_workers(bucket_runtime *rts, size_t count, int stop_write) {
+    atomic_store(&G_stop_workers, true);
+    close(stop_write);
+    for (size_t i = count; i-- > 0;) {
+        if (!rts[i].thread_started) continue;
+        int err = pthread_join(rts[i].thread, NULL);
+        if (err) {
+            /* Session and context may still be in use. Close the control
+             * connection by exiting. Only independent cleanup may follow. */
+            log_warn("cannot join FUSE worker: %s", strerror(err));
+            _exit(1);
+        }
+    }
+}
+
+/* A replacement driver has neither FUSE sessions nor S3 context. */
+static int drain_export(bucket_runtime *rts, size_t count, int stop_write,
+                        bool fenced, bool complete, int (*verify)(void)) {
+    int rc = -1;
+    if (fenced && exports && generation.count == count &&
+        original_mounts(rts, count, complete) &&
+        !inspect_export(NULL, true, complete) && !verify()) {
+        rc = 0;
+        for (size_t i = count; i-- > 0;) {
+            export_item *e = &exports[i];
+            if (e->layer == NATIVE && remove_layer(e, NATIVE, !rts)) { rc = -1; break; }
+        }
+        if (!rc) rc = verify();
+    }
+    if (rts) stop_fuse_workers(rts, count, stop_write);
+    for (size_t i = count; i-- > 0;) {
+        if (rts && rts[i].fuse) fuse_destroy(rts[i].fuse);
+        if (rc) continue;
+        export_item *e = &exports[i];
+        if (e->layer == PEER) rc = remove_layer(e, PEER, !rts);
+        if (!rc && e->layer == BUCKET) rc = remove_layer(e, BUCKET, !rts);
+    }
+    if (rc || mount_info(SIDECAR_EXPORT, NULL, true) != 1 || verify()) return -1;
+    log_info("phase: observer verified empty propagated export");
+    return 0;
+}
+
+#ifdef BUCKETFS_ENABLE_SIDECAR
+static int load_plan(void) {
+    int fd = open(PLAN, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    FILE *in = fdopen(fd, "r");
+    if (!in) { close(fd); return -1; }
+    int rc = -1;
+    if (fstat(fd, &st) || st.st_uid || !S_ISREG(st.st_mode) || (st.st_mode & 0077) ||
+        fread(&generation, sizeof(generation), 1, in) != 1 || !same_generation() ||
+        !generation.count || generation.count > (SIZE_MAX - sizeof(generation)) / sizeof(*exports) ||
+        (size_t)st.st_size != sizeof(generation) + generation.count * sizeof(*exports)) goto done;
+    exports = calloc(generation.count, sizeof(*exports));
+    if (!exports || fread(exports, sizeof(*exports), generation.count, in) != generation.count) goto done;
+    for (size_t i = 0; i < generation.count; i++) {
+        const export_item *e = &exports[i];
+        const char *safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+        if (e->bucket[sizeof(e->bucket)-1] || e->relative[sizeof(e->relative)-1] ||
+            !valid_relative_path(e->bucket, false) || strspn(e->bucket, safe) != strlen(e->bucket) ||
+            (*e->relative && (!valid_relative_path(e->relative, false) ||
+                              strpbrk(e->relative, " \t\n\\\r")))) goto done;
+        for (size_t j = 0; j < i; j++) if (!strcmp(e->bucket, exports[j].bucket)) goto done;
+    }
+    rc = 0;
+done:
+    fclose(in);
+    return rc;
+}
+
+static int cleanup_only(void) {
+    if (geteuid() || lock_generation() < 0 ||
+        (unlink(SIDECAR_GATE "/ready") && errno != ENOENT) ||
+        verify_pod_volumes(true) || load_plan()) return 1;
+    for (int i = 0; i < 80; i++) {
+        /* Hold both exclusive locks until this short-lived helper exits. */
+        if (lock_sidecar_workdir(false) >= 0)
+            return drain_export(NULL, generation.count, -1, true, false, confirm_view) != 0;
+        poll(NULL, 0, 100);
+    }
+    log_warn("writer gate busy; leaving export intact");
+    return 1;
+}
+#endif
+
+static int quiesce(bucket_runtime *rts, size_t count, int stop_write) {
+    int rc = 0;
+    bool writable = false;
+    for (size_t i = 0; i < count; i++)
+        if (*rts[i].ctx.cfg.workdir) writable = true;
+    for (size_t i = count; i-- > 0;) {
+        bucket_runtime *rt = &rts[i];
+        if (!rt->bind_mounted) continue;
+        const char *path = rt->bind_path;
+        if (!owns_mount(path, rt->bind_id) || mount_info(path, NULL, true) != 1) {
+            log_warn("cannot verify owned bind mount at %s", path);
+            rc = -1;
+            continue;
+        }
+        if (umount2(path, 0) != 0) {
+            int err = errno;
+            log_warn("cannot quiesce %s: %s", path, strerror(err));
+            rc = -1;
+            if (err != EBUSY || !owns_mount(path, rt->bind_id) ||
+                mount_info(path, NULL, true) != 1 || retire_busy_cache(rt) != 0 ||
+                umount2(path, MNT_DETACH) != 0) continue;
+        }
+        if (mount_info(path, NULL, true) != 0) {
+            log_warn("mounts remain under workdir %s", path);
+            rc = -1;
+            continue;
+        }
+        rt->bind_mounted = false;
+        log_info("phase: native workdir unmounted: %s", path);
+    }
+    stop_fuse_workers(rts, count, stop_write);
+    for (size_t i = count; i-- > 0;) {
+        bucket_runtime *rt = &rts[i];
+        if (!rt->fuse) continue;
+        if (rt->fuse_mounted) {
+            const char *path = rt->mount_path;
+            if (rt->bind_mounted || !owns_mount(path, rt->fuse_id) ||
+                mount_info(path, NULL, true) != 1) {
+                log_warn("cannot release owned FUSE mount at %s", path);
+                rc = -1;
+            } else {
+                /* A publishing runtime already needs mount privileges. Close
+                 * the session first, then require a real, non-lazy unmount
+                 * result even for its read-only buckets. Preserve fusermount
+                 * support for entirely read-only, unprivileged runtimes. */
+                if (writable) {
+                    fuse_destroy(rt->fuse);
+                    rt->fuse = NULL;
+                    if (umount2(path, UMOUNT_NOFOLLOW)) {
+                        log_warn("strict FUSE unmount failed at %s: %s", path, strerror(errno));
+                        rc = -1;
+                    }
+                } else {
+                    fuse_unmount(rt->fuse);
+                }
+                if (mount_info(path, NULL, true) != 0) {
+                    log_warn("mounts remain under bucket %s", path);
+                    rc = -1;
+                }
+            }
+        }
+        if (rt->fuse) fuse_destroy(rt->fuse);
+    }
+    return rc;
+}
+
+/* One shared depth-first cursor. Keep only the ancestor chain, a marker
+ * descriptor and at most one regular data descriptor per worker. */
+typedef struct scan_dir {
+    DIR *stream;
+    size_t prefix_len;
+    struct scan_dir *parent;
+} scan_dir;
+
 /* The exact marker path bypasses incremental comparison and uploads last. */
 typedef struct {
     const char *workdir;
     const char *marker;
     int marker_fd;
+    pthread_mutex_t lock;
+    scan_dir *dir;
+    char prefix[PATH_MAX];
 } commit_state;
 
 static int upload_file(int fd, const char *path) {
-    if (termination_requested()) return -EINTR;
+    if (transfer_cancelled()) return -EINTR;
     log_info("upload %s", path);
     int rc = s3_upload(path, fd);
     if (rc != 0) log_warn("upload failed: %s (%d)", path, rc);
@@ -2718,7 +3142,7 @@ static int hash_open_file(int fd, const struct stat *before, unsigned char sha25
     int rc = EVP_DigestInit_ex(digest, EVP_sha256(), NULL) == 1 ? 0 : -EIO;
     unsigned char buf[64 * 1024];
     for (off_t offset = 0; rc == 0 && offset < before->st_size;) {
-        if (termination_requested()) {
+        if (transfer_cancelled()) {
             rc = -EINTR;
             break;
         }
@@ -2729,18 +3153,13 @@ static int hash_open_file(int fd, const struct stat *before, unsigned char sha25
         if (n <= 0 || EVP_DigestUpdate(digest, buf, (size_t)n) != 1) rc = -EIO;
         else offset += n;
     }
-    struct stat after;
-    if (rc == 0 && (fstat(fd, &after) != 0 || before->st_size != after.st_size ||
-                    before->st_mtim.tv_sec != after.st_mtim.tv_sec ||
-                    before->st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
-                    before->st_ctim.tv_sec != after.st_ctim.tv_sec ||
-                    before->st_ctim.tv_nsec != after.st_ctim.tv_nsec ||
-                    !finish_sha256(digest, sha256))) rc = -EIO;
+    if (rc == 0 && !finish_sha256(digest, sha256)) rc = -EIO;
     EVP_MD_CTX_free(digest);
     return rc;
 }
 
-static int sync_file(int fd, const struct stat *st, const char *workdir, const char *relative) {
+static int sync_file(int fd, const struct stat *st, const char *workdir,
+                     const char *relative, bool *skipped) {
     char path[PATH_MAX], key[PATH_MAX];
     int rc = append_path(workdir, relative, path, sizeof(path));
     if (rc != 0) return rc;
@@ -2759,73 +3178,117 @@ static int sync_file(int fd, const struct stat *st, const char *workdir, const c
             return rc;
         }
         if (!memcmp(entry->content.sha256, sha256, sizeof(sha256))) {
-            ctx->skipped_files++;
-            ctx->skipped_bytes += (uint64_t)st->st_size;
+            *skipped = true;
             return 0;
         }
     }
-    rc = upload_file(fd, path);
-    if (rc == 0) {
-        ctx->uploaded_files++;
-        ctx->uploaded_bytes += (uint64_t)st->st_size;
+    return upload_file(fd, path);
+}
+
+/* Takes ownership of fd even on failure. */
+static int push_dir(commit_state *state, int fd, size_t len) {
+    if (fd < 0) return -EIO;
+    scan_dir *dir = malloc(sizeof(*dir));
+    if (!dir || !(dir->stream = fdopendir(fd))) {
+        free(dir);
+        close(fd);
+        return -EIO;
     }
+    dir->parent = state->dir;
+    dir->prefix_len = len;
+    state->dir = dir;
+    return 0;
+}
+
+static int pop_dir(commit_state *state) {
+    scan_dir *dir = state->dir;
+    state->dir = dir->parent;
+    int rc = closedir(dir->stream);
+    free(dir);
     return rc;
 }
 
-static int commit_directory(int fd, const char *relative, commit_state *state) {
-    int scan = open_scratch(fd, ".", O_RDONLY | O_DIRECTORY);
-    if (scan < 0) return -1;
-    DIR *dir = fdopendir(scan);
-    if (!dir) {
-        close(scan);
-        return -1;
-    }
-    int rc = 0;
-    for (;;) {
-        if (termination_requested()) {
-            rc = -1;
-            break;
-        }
+/* Under the cursor lock, claim each path exactly once. Never trust d_type
+ * or follow a link or a mount into a different tree. */
+static int claim_upload(commit_state *state, char child[PATH_MAX], struct stat *opened, int *file) {
+    while (state->dir) {
+        if (transfer_cancelled()) return -EINTR;
+        scan_dir *dir = state->dir;
         errno = 0;
-        struct dirent *entry = readdir(dir);
+        struct dirent *entry = readdir(dir->stream);
         if (!entry) {
-            if (errno) rc = -1;
-            break;
+            if (errno || pop_dir(state) != 0) return -EIO;
+            continue;
         }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-
-        char child[PATH_MAX];
-        int len = snprintf(child, sizeof(child), "%s%s%s", relative,
-                           *relative ? "/" : "", entry->d_name);
+        state->prefix[dir->prefix_len] = 0;
+        int len = snprintf(child, PATH_MAX, "%s%s%s", state->prefix,
+                           dir->prefix_len ? "/" : "", entry->d_name);
+        if (len < 0 || len >= PATH_MAX) return -ENAMETOOLONG;
+        int fd = dirfd(dir->stream);
         struct stat st;
-        if (len < 0 || (size_t)len >= sizeof(child) ||
-            fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            rc = -1;
-            break;
-        }
+        if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -EIO;
         if (!S_ISDIR(st.st_mode) && (!S_ISREG(st.st_mode) || st.st_nlink != 1)) continue;
         int item = open_scratch(fd, entry->d_name, O_RDONLY | O_NONBLOCK |
                                 (S_ISDIR(st.st_mode) ? O_DIRECTORY : 0));
-        struct stat opened;
-        if (item < 0 || fstat(item, &opened) != 0 ||
-            opened.st_dev != st.st_dev || opened.st_ino != st.st_ino) {
-            if (item >= 0) close(item);
-            rc = -1;
-            break;
+        if (item < 0) return -EIO;
+        if (fstat(item, opened) != 0 || opened->st_dev != st.st_dev ||
+            opened->st_ino != st.st_ino || opened->st_mode != st.st_mode ||
+            opened->st_nlink != st.st_nlink) {
+            close(item);
+            return -EIO;
         }
         if (S_ISDIR(st.st_mode)) {
-            rc = commit_directory(item, child, state);
+            if (push_dir(state, item, len) != 0) return -EIO;
+            memcpy(state->prefix, child, len + 1);
         } else if (!strcmp(child, state->marker)) {
+            if (state->marker_fd >= 0) {
+                close(item);
+                return -EIO;
+            }
             state->marker_fd = item;
-            continue;
         } else {
-            rc = sync_file(item, &opened, state->workdir, child);
+            *file = item;
+            return 1;
         }
-        close(item);
-        if (rc != 0) break;
     }
-    closedir(dir);
-    return rc;
+    return 0;
+}
+
+static int upload_next(void *arg) {
+    commit_state *state = arg;
+    char child[PATH_MAX];
+    struct stat before, after;
+    int fd = -1;
+    pthread_mutex_lock(&state->lock);
+    int rc = claim_upload(state, child, &before, &fd);
+    if (rc < 0) atomic_store(G_transfer_stop, true);
+    pthread_mutex_unlock(&state->lock);
+    if (rc <= 0) return rc;
+
+    /* Baselines are immutable. Hash and stream outside the cursor lock. */
+    bool skipped = false;
+    rc = sync_file(fd, &before, state->workdir, child, &skipped);
+    if (rc == 0 && (fstat(fd, &after) != 0 || after.st_nlink != 1 ||
+                    before.st_size != after.st_size ||
+                    before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+                    before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+                    before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+                    before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) rc = -EIO;
+    close(fd);
+    if (rc != 0) return -EIO;
+
+    bucket_ctx *ctx = current_ctx();
+    pthread_mutex_lock(&state->lock);
+    if (skipped) {
+        ctx->skipped_files++;
+        ctx->skipped_bytes += (uint64_t)before.st_size;
+    } else {
+        ctx->uploaded_files++;
+        ctx->uploaded_bytes += (uint64_t)before.st_size;
+    }
+    pthread_mutex_unlock(&state->lock);
+    return 1;
 }
 
 static int commit_bucket(bucket_runtime *rt) {
@@ -2839,6 +3302,7 @@ static int commit_bucket(bucket_runtime *rt) {
         .workdir = cfg()->workdir,
         .marker = cfg()->lastuploadfile,
         .marker_fd = -1,
+        .lock = PTHREAD_MUTEX_INITIALIZER,
     };
     int rc = 0;
     bool managed_marker = G_shared_namespace && !strcmp(state.marker, ".bucketfs-committed");
@@ -2848,7 +3312,11 @@ static int commit_bucket(bucket_runtime *rt) {
         log_warn("reserved sidecar marker was created by the workload");
         rc = -1;
     }
-    if (rc == 0) rc = commit_directory(fd, "", &state);
+    if (rc == 0) rc = push_dir(&state, open_scratch(fd, ".", O_RDONLY | O_DIRECTORY), 0);
+    if (rc == 0) rc = run_transfers(&rt->ctx, cfg()->transfer_workers, upload_next, &state);
+    while (state.dir) pop_dir(&state);
+    pthread_mutex_destroy(&state.lock);
+    /* Only the coordinator can create or send a marker, after all joins. */
     if (rc == 0 && managed_marker && !termination_requested()) {
         const char marker[] = "bucketfs sync complete\n";
         state.marker_fd = openat(fd, state.marker, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -3048,7 +3516,8 @@ static int run_daemon(control_endpoint *control, const config_list *list,
     if (G_signal_fd < 0 || pipe2(stop, O_CLOEXEC) != 0 ||
         pipe2(failed, O_CLOEXEC | O_NONBLOCK) != 0 ||
         pipe2(mounted, O_CLOEXEC | O_NONBLOCK) != 0) goto cleanup;
-    if (G_shared_namespace && make_sidecar_disk_private() != 0) {
+    if (G_shared_namespace && (lock_generation() < 0 || !access(PLAN, F_OK) ||
+                               errno != ENOENT || verify_pod_volumes(false))) {
         log_warn("missing /dev/fuse or cannot verify the private Pod disk and shared export");
         goto cleanup;
     }
@@ -3062,10 +3531,13 @@ static int run_daemon(control_endpoint *control, const config_list *list,
         goto drain;
     }
     log_info("phase: all workdirs prepared");
+    /* Before a complete ownership plan exists we have attached nothing.
+     * Never reconcile an incomplete in-memory plan against external mounts. */
+    if (G_shared_namespace && plan_exports(rts, list->len)) goto cleanup;
     struct pollfd worker = { .fd = failed[0], .events = POLLIN };
     /* Preparation and all FUSE handshakes precede the first writable bind. */
     for (size_t i = 0; !attach && i < list->len; i++) {
-        if (termination_requested() || mount_bucket_fuse(&rts[i], mounted[0], failed[0]) != 0) {
+        if (termination_requested() || mount_bucket_fuse(&rts[i], mounted[0], failed[0], i) != 0) {
             log_warn("FUSE initialization failed for %s", rts[i].ctx.cfg.bucket);
             goto drain;
         }
@@ -3080,9 +3552,10 @@ static int run_daemon(control_endpoint *control, const config_list *list,
     if (termination_requested() || poll(&worker, 1, 0) != 0 || listen_control(control) != 0)
         goto drain;
     if (G_shared_namespace) {
-        if (sidecar_notice("mounts", rts, list->len) != 0 ||
+        if (!original_mounts(rts, list->len, true) || inspect_export(NULL, true, true) ||
+            save_plan() || sidecar_notice("mounts", NULL) ||
             await_observer(SIDECAR_GATE "/ack/seen", failed[0]) != 0 ||
-            sidecar_notice("ready", NULL, 0) != 0) {
+            sidecar_notice("ready", NULL) != 0) {
             log_warn("shared mount generation failed readiness");
             goto drain;
         }
@@ -3104,7 +3577,7 @@ drain:
             sealed = writer_gate >= 0;
             if (!sealed) log_warn("no exclusive sealed writer gate; refusing publication");
         }
-        if (released && writer_gate < 0) {
+        if (writer_gate < 0) {
             /* Readiness is gone. Give the cooperative launcher time to stop. */
             for (int i = 0; i < 60 && writer_gate < 0; i++) {
                 writer_gate = lock_sidecar_workdir(false);
@@ -3118,19 +3591,15 @@ drain:
         control->listener = -1;
     }
     G_active_ctx = NULL;
-    int drained = quiesce(rts, list->len, stop[1], !released || writer_gate >= 0);
+    int drained = G_shared_namespace ?
+        drain_export(rts, list->len, stop[1], writer_gate >= 0, released, confirm_view) :
+        quiesce(rts, list->len, stop[1]);
     stop[1] = -1;
     /* Check worker failures again: one can occur as commit is being admitted. */
     struct pollfd worker_status = { .fd = failed[0], .events = POLLIN };
-    if (G_shared_namespace && client >= 0 && drained == 0) {
-        mount_record exported;
-        if (!sealed || !sidecar_disk_is_private() || !check_export(&exported) ||
-            mount_info(SIDECAR_EXPORT, NULL, true) != 1 ||
-            sidecar_notice("unmounted", NULL, 0) != 0 ||
-            await_observer(SIDECAR_GATE "/ack/drained", failed[0]) != 0) {
-            log_warn("propagated teardown not verified; refusing publication");
-            drained = -1;
-        }
+    if (G_shared_namespace && (!sealed || drained)) {
+        log_warn("seal or propagated teardown not verified; refusing publication");
+        drained = -1;
     }
     if (client >= 0 && drained == 0 && poll(&worker_status, 1, 0) == 0 &&
         !termination_requested()) {
@@ -3144,6 +3613,7 @@ drain:
     if (client >= 0) log_info("commit %s", rc == 0 ? "succeeded" : "failed");
 
 cleanup:
+    free(exports);
     if (writer_gate >= 0) close(writer_gate);
     if (rts) {
         for (size_t i = 0; i < list->len; i++) {
@@ -3229,7 +3699,8 @@ static int request_commit(control_endpoint *control, const commit_request *reque
                    receive_packet(fd, &status, sizeof(status)) && status == 0;
     close(fd);
     if (!success) {
-        log_warn("commit failed or configuration has changed; log: %s/%s",
+        log_warn("commit failed. Check the log: %s/%s. For an active daemon use the "
+                 "original binary and unchanged configuration to commit before upgrading.",
                  control->directory, control->log_name);
         return 1;
     }
@@ -3243,6 +3714,10 @@ static void print_usage(FILE *out) {
 }
 
 int main(int argc, char **argv) {
+#ifdef BUCKETFS_ENABLE_SIDECAR
+    const char *role = getenv("BUCKETFS_SHARED_NAMESPACE");
+    if (role && !strcmp(role, "cleanup")) return argc == 1 ? cleanup_only() : 1;
+#endif
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         print_usage(stdout);
         return 0;
@@ -3269,7 +3744,14 @@ int main(int argc, char **argv) {
     }
 
     commit_request request = { .mount_namespace = (uint64_t)ns.st_ino };
-    SHA256((const unsigned char *)list.items, list.len * sizeof(*list.items), request.fingerprint);
+    /* Commit identity is deliberately local to one version and config layout. */
+    unsigned char identity[sizeof(VERSION_STR) + SHA256_DIGEST_LENGTH] = VERSION_STR;
+    if (!SHA256((const unsigned char *)list.items, list.len * sizeof(*list.items),
+                identity + sizeof(VERSION_STR)) ||
+        !SHA256(identity, sizeof(identity), request.fingerprint)) {
+        config_list_free(&list);
+        return 1;
+    }
     control_endpoint control;
     describe_control(&control, config_file);
     G_progname = argv[0];

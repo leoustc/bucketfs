@@ -19,6 +19,8 @@ aws_access_key_id = REPLACE_WITH_ACCESS_KEY_ID
 aws_secret_access_key = REPLACE_WITH_SECRET_ACCESS_KEY
 # Use a distinct prefix for each attempt, or coordinate remote state externally.
 workdir = /workflow-data/jobs/job-001
+# Concurrent objects for both startup and commit (1–8, 1 is sequential).
+transfer_workers = 4
 # The application creates this marker after finishing its work.
 lastuploadfile = .exitcode
 # s3PathStyleAccess = true

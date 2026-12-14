@@ -25,6 +25,7 @@ TEST_BINARY = Path(sys.argv.pop(1)).resolve()
 
 class FakeS3(http.server.ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 32
 
     def __init__(self):
         super().__init__(("127.0.0.1", 0), S3Handler)
@@ -34,6 +35,8 @@ class FakeS3(http.server.ThreadingHTTPServer):
         self.failed_puts = set()
         self.failed_gets = set()
         self.invalid_pagination = False
+        self.list_pages = None
+        self.next_tokens = None
         self.endpoint_path = ""
         self.validate_signatures = False
         self.signed_targets = []
@@ -108,6 +111,17 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
         if target is None:
             return
         key, _ = target
+        if key == "/fixture/unknown":
+            self.send_response(200)
+            self.end_headers()
+            return
+        if key == "/fixture/denied":
+            self.respond(403)
+            return
+        if key in self.server.failed_gets:
+            self.server.failed_gets.remove(key)
+            self.respond(503)
+            return
         body = self.server.objects.get(key)
         self.respond(404 if body is None else 200, body or b"")
 
@@ -122,17 +136,37 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
                 self.respond(200, b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")
                 return
             prefix = key + "/" + query.get("prefix", [""])[0]
+            if prefix == "/fixture/unavailable/":
+                self.respond(503)
+                return
+            if prefix == "/fixture/bad/":
+                self.respond(200, b"<broken")
+                return
             # Exercise both an encoded S3 listing and the legacy raw XML fixture.
             encoded = self.server.validate_signatures and query.get("encoding-type") == ["url"]
             items = []
-            for object_key in sorted(self.server.objects):
+            keys = sorted(self.server.objects)
+            pagination = "<IsTruncated>false</IsTruncated>"
+            if self.server.list_pages:
+                page = int(query.get("continuation-token", ["0"])[0])
+                if self.server.next_tokens:
+                    page = len(self.server.operations) - 1
+                    if page >= len(self.server.next_tokens):
+                        self.respond(503)  # Bound even a broken client's loop.
+                        return
+                keys = self.server.list_pages[page]
+                if self.server.next_tokens or page + 1 < len(self.server.list_pages):
+                    token = self.server.next_tokens[page] if self.server.next_tokens else page + 1
+                    pagination = ("<IsTruncated>true</IsTruncated>"
+                                  f"<NextContinuationToken>{token}</NextContinuationToken>")
+            for object_key in keys:
                 if object_key.startswith(prefix):
                     name = object_key[len(key) + 1:]
                     escaped = quote(name, safe="") if encoded else escape(name)
                     items.append(f"<Contents><Key>{escaped}</Key></Contents>")
             encoding = "<EncodingType>url</EncodingType>" if encoded else ""
             self.respond(200, (
-                "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                f"<ListBucketResult>{pagination}"
                 f"{encoding}{''.join(items)}</ListBucketResult>"
             ).encode())
         elif key in self.server.failed_gets:
@@ -233,6 +267,21 @@ class S3Handler(http.server.BaseHTTPRequestHandler):
         self.respond(204)
 
 
+class KeepAliveHandler(S3Handler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def do_GET(self):
+        if "?" not in self.path:
+            self.server.download_connections.add(self.client_address)
+        super().do_GET()
+
+    def do_PUT(self):
+        if not self.path.endswith("/status/done"):
+            self.server.upload_connections.add(self.client_address)
+        super().do_PUT()
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="bucketfs-test-")
@@ -261,8 +310,12 @@ class LifecycleTests(unittest.TestCase):
                 self.wait_for(lambda: not socket_path.exists())
             log_path.unlink(missing_ok=True)
 
-    def endpoint(self):
+    def endpoint(self, keep_alive=False):
         server = FakeS3()
+        if keep_alive:
+            server.RequestHandlerClass = KeepAliveHandler
+            server.download_connections = set()
+            server.upload_connections = set()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
@@ -277,7 +330,7 @@ class LifecycleTests(unittest.TestCase):
     def bucket(self, name):
         return f"{self.base.name}-{name}"
 
-    def write_config(self, *settings, path=None, retries=1, marker="status/done"):
+    def write_config(self, *settings, path=None, retries=1, marker="status/done", workers=None):
         path = path or self.config
         sections = []
         for bucket, server, writable in settings:
@@ -286,6 +339,7 @@ class LifecycleTests(unittest.TestCase):
                 f"region = us-east-1\ncachepath = {self.cache}\n"
                 "aws_access_key_id = fake-only\naws_secret_access_key = fake-only\n"
                 f"download_retries = {retries}\n"
+                + (f"transfer_workers = {workers}\n" if workers is not None else "")
                 + (f"workdir = /{bucket}/job/\nlastuploadfile = {marker}\n" if writable else "")
             )
         path.write_text("\n".join(sections))
@@ -327,6 +381,14 @@ class LifecycleTests(unittest.TestCase):
         (root / "data").write_bytes(b"new data")
         (root / "status").mkdir(exist_ok=True)
         (root / "status" / "done").write_bytes(b"current marker")
+
+    def test_lazy_metadata_errors_and_cache_allocation(self):
+        server = self.endpoint()
+        server.objects.update({"/fixture/listed": b"data", "/fixture/empty": b"",
+                               "/fixture/dir/file": b"nested"})
+        server.failed_gets.add("/fixture/listed")
+        probe = self.run_cli(server.endpoint, self.cache, binary=TEST_BINARY.with_name("metadata"))
+        self.assertEqual(probe.returncode, 0, probe.stderr)
 
     def test_cli(self):
         for option in ("--kill", "-foreground", "-g", "-c"):
@@ -396,6 +458,368 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotEqual(self.start().returncode, 0)
         self.assertEqual(self.read_events(), [])
         self.assertEqual(s3.operations, [])
+
+    def test_worker_limits_and_single_thread_fallback(self):
+        server = self.endpoint(keep_alive=True)
+        bucket = self.bucket("serial")
+        for value in ("", "bad", "2x", "-1", "0", "9", "9" * 50):
+            self.write_config((bucket, server, True), workers=value)
+            self.assertNotEqual(self.start().returncode, 0, value)
+        self.assertEqual(server.operations, [])
+        self.write_config((bucket, server, True), workers=1)
+        server.objects = {f"/{bucket}/job/{i}": bytes([i]) for i in range(10)}
+        self.assertEqual(self.start(env=dict(self.env, BFS_TEST_TRACE_POOL="1")).returncode, 0)
+        self.assertEqual(len(server.download_connections), 1)
+        self.assertFalse(any(a.startswith("download-") for _, a, _ in self.read_events()))
+        for i in range(10):
+            (self.workdir(bucket) / str(i)).write_bytes(b"x")
+        self.assertEqual(self.commit().returncode, 0)
+        self.assertEqual(len(server.upload_connections), 1)
+        self.assertFalse(any(a.startswith("upload-") for _, a, _ in self.read_events()))
+        self.assertEqual(set(server.objects.values()), {b"x"})
+
+    def test_default_parallel_upload_bound_and_marker_barrier_across_endpoints(self):
+        buckets = [(self.bucket(name), self.endpoint(keep_alive=True), True) for name in ("a", "b")]
+        self.write_config(*buckets)
+        for bucket, server, _ in buckets:
+            server.validate_signatures = True
+            prefix = f"/{bucket}/job/"
+            server.objects = {prefix + "same": b"old", prefix + "skip": b"stay",
+                              prefix + "status/done": b"inherited"}
+        self.assertEqual(self.start(env=dict(self.env, BFS_TEST_TRACE_POOL="1")).returncode, 0)
+        lock = threading.Lock()
+        full, release = threading.Event(), threading.Event()
+        active = peak = 0
+        traces = []
+        expected = {}
+
+        def observe(method, key):
+            nonlocal active, peak
+            with lock:
+                traces.append((method, key, [a for _, a, _ in self.read_events()]))
+                active += 1
+                peak = max(peak, active)
+                if active == 4:
+                    full.set()
+            release.wait(8)
+            with lock:
+                active -= 1
+
+        for bucket, server, _ in buckets:
+            server.observe_request = observe
+            root = self.workdir(bucket)
+            data = {f"dir{i % 3}/sub/{i}": f"{bucket}-{i}".encode() for i in range(15)}
+            data["same"] = b"new"
+            for relative, value in data.items():
+                (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                (root / relative).write_bytes(value)
+            expected[bucket] = {f"/{bucket}/job/{key}": value for key, value in data.items()}
+        with concurrent.futures.ThreadPoolExecutor(1) as runner:
+            pending = runner.submit(self.commit)
+            try:
+                self.assertTrue(full.wait(5))
+                self.assertFalse(pending.done())
+                self.assertEqual(len(traces), 4)
+                self.assertTrue(all(key.startswith(f"/{buckets[0][0]}/job/") and
+                                    not key.endswith("/done") for _, key, _ in traces))
+            finally:
+                release.set()
+            self.assertEqual(pending.result().returncode, 0)
+        self.assertEqual(peak, 4)
+        self.assertTrue(all(method == "PUT" and events.count("fuse-unmounted") == 2 and
+                            events.count("bind-unmounted") == 2 for method, _, events in traces))
+        for index, (bucket, server, _) in enumerate(buckets, 1):
+            marker = f"/{bucket}/job/status/done"
+            puts = [key for method, key in server.operations if method == "PUT"]
+            self.assertCountEqual(puts[:-1], expected[bucket])
+            self.assertEqual(puts[-1], marker)
+            self.assertEqual(server.objects, expected[bucket] | {
+                f"/{bucket}/job/skip": b"stay", marker: b"inherited"})
+            self.assertEqual(server.bad_signatures, [])
+            self.assertLessEqual(len(server.upload_connections), 4)
+            events, = [events for _, key, events in traces if key == marker]
+            self.assertEqual(events.count("upload-joined"), 3 * index)
+
+    def test_failed_upload_worker_creation_joins_and_suppresses_marker(self):
+        server, bucket = self.endpoint(), self.bucket("partial")
+        self.write_config((bucket, server, True), workers=4)
+        env = dict(self.env, BFS_TEST_TRACE_POOL="1", BFS_TEST_FAIL_SECOND_UPLOAD_THREAD="1")
+        self.assertEqual(self.start(env=env).returncode, 0)
+        self.write_outputs(bucket)
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertEqual([a for _, a, _ in self.read_events() if a.startswith("upload-")],
+                         ["upload-started", "upload-joined"])
+        self.assertNotIn(("PUT", f"/{bucket}/job/status/done"), server.operations)
+
+    def test_fuse_join_failure_aborts_before_destroy_or_put(self):
+        server = self.endpoint()
+        a, b = self.bucket("first"), self.bucket("last")
+        self.write_config((a, server, True), (b, server, True))
+        for index in (1, 2):
+            self.assertEqual(self.start(env=dict(self.env, BFS_TEST_FAIL_FUSE_JOIN=str(index))).returncode, 0)
+            self.write_outputs(a)
+            self.write_outputs(b)
+            self.assertNotEqual(self.commit().returncode, 0)
+            self.assertFalse(any(m == "PUT" for m, _ in server.operations))
+            self.assertEqual(self.read_events()[-1][1], "fuse-worker-joined")
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.commit().returncode, 0)
+
+    def test_foreign_child_prevents_unmount_and_publication(self):
+        server, bucket = self.endpoint(), self.bucket("nested")
+        self.write_config((bucket, server, True))
+        self.assertEqual(self.start(env=dict(self.env, BFS_TEST_FOREIGN_CHILD="1")).returncode, 0)
+        self.write_outputs(bucket)
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertFalse(any(m == "PUT" for m, _ in server.operations))
+        self.assertFalse(any("unmounted" in action or "detached" in action
+                             for _, action, _ in self.read_events()))
+
+    def test_upload_join_error_prevents_publication(self):
+        server, bucket = self.endpoint(), self.bucket("join")
+        self.write_config((bucket, server, True), workers=2)
+        env = dict(self.env, BFS_TEST_FAIL_UPLOAD_JOIN="1")
+        self.assertEqual(self.start(env=env).returncode, 0)
+        self.write_outputs(bucket)
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertEqual(server.objects, {f"/{bucket}/job/data": b"new data"})
+        self.assertNotIn(("PUT", f"/{bucket}/job/status/done"), server.operations)
+        # A fresh runtime can reclaim the interrupted daemon's control socket.
+        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.commit().returncode, 0)
+
+    def test_upload_walk_ignores_links_and_special_files(self):
+        server, bucket = self.endpoint(), self.bucket("walk")
+        self.write_config((bucket, server, True), workers=8)
+        self.assertEqual(self.start().returncode, 0)
+        self.write_outputs(bucket)
+        root = self.workdir(bucket)
+        (root / "link").symlink_to(root / "data")
+        (root / "loop").symlink_to(root)
+        (root / "shared").write_bytes(b"shared")
+        os.link(root / "shared", root / "alias")
+        os.mkfifo(root / "pipe")
+        self.assertEqual(self.commit().returncode, 0)
+        self.assertEqual(server.objects, {f"/{bucket}/job/data": b"new data",
+                                          f"/{bucket}/job/status/done": b"current marker"})
+
+    def test_change_during_upload_blocks_marker(self):
+        server, bucket = self.endpoint(), self.bucket("mutated")
+        self.write_config((bucket, server, True))
+        self.assertEqual(self.start().returncode, 0)
+        self.write_outputs(bucket)
+
+        def mutate(method, key):
+            if key.endswith("/data"):
+                (self.workdir(bucket) / "data").write_bytes(b"modified during PUT")
+
+        server.observe_request = mutate
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertIn(("PUT", f"/{bucket}/job/data"), server.operations)
+        self.assertNotIn(("PUT", f"/{bucket}/job/status/done"), server.operations)
+
+    def check_blocked_upload(self, signal_cancel):
+        server, bucket = self.endpoint(), self.bucket("cancel")
+        self.write_config((bucket, server, True), workers=2)
+        self.assertEqual(self.start(env=dict(self.env, BFS_TEST_TRACE_POOL="1")).returncode, 0)
+        self.write_outputs(bucket)
+        (self.workdir(bucket) / "other").write_bytes(b"other")
+        both, release = threading.Event(), threading.Event()
+        prefix = f"/{bucket}/job/"
+        if not signal_cancel:
+            server.failed_puts.add(prefix + "other")
+
+        def observe(method, key):
+            if sum(m == "PUT" for m, _ in server.operations) == 2:
+                both.set()
+            both.wait(5)
+            if signal_cancel or key == prefix + "data":
+                release.wait(8)
+
+        server.observe_request = observe
+        with concurrent.futures.ThreadPoolExecutor(1) as runner:
+            pending = runner.submit(self.commit)
+            try:
+                self.assertTrue(both.wait(5))
+                if signal_cancel:
+                    os.kill(int(self.read_events()[0][0]), signal.SIGTERM)
+                self.assertNotEqual(pending.result(timeout=5).returncode, 0)
+            finally:
+                release.set()
+        self.assertEqual([a for _, a, _ in self.read_events() if a.startswith("upload-")],
+                         ["upload-started", "upload-joined"])
+        self.assertCountEqual([key for m, key in server.operations if m == "PUT"],
+                              [prefix + "data", prefix + "other"])
+
+    def test_upload_error_cancels_inflight_worker(self):
+        self.check_blocked_upload(False)
+
+    def test_signal_cancels_parallel_uploads(self):
+        self.check_blocked_upload(True)
+
+    def test_multiple_multipart_objects_share_workers(self):
+        server, bucket, root = self.multipart_workdir("parallel-parts")
+        barrier = threading.Barrier(2, timeout=5)
+        first = set()
+        complete_at_marker = []
+
+        def observe(method, key):
+            if key.endswith("/status/done"):
+                complete_at_marker.extend(op[1] for op in server.multipart if op[0] == "complete")
+            elif key not in first:
+                first.add(key)
+                barrier.wait()
+
+        server.observe_request = observe
+        files = {"one": b"1" * 129, "two": b"2" * 159}
+        for name, value in files.items():
+            (root / name).write_bytes(value)
+        self.assertEqual(self.commit().returncode, 0)
+        self.assertCountEqual(complete_at_marker, first)
+        for name, value in files.items():
+            key = f"/{bucket}/job/{name}"
+            self.assertEqual(server.objects[key], value)
+            self.assertEqual([op[2] for op in server.multipart if op[:2] == ("part", key)], [1, 2, 3])
+        self.assertEqual(server.bad_signatures, [])
+        self.assertFalse(server.uploads)
+
+    def test_bounded_prefetch_joins_before_mount_across_endpoints(self):
+        a, b = self.endpoint(keep_alive=True), self.endpoint(keep_alive=True)
+        buckets = [(self.bucket("a"), a, True), (self.bucket("b"), b, True)]
+        self.write_config(*buckets, workers=4)
+        lock = threading.Lock()
+        release, full = threading.Event(), threading.Event()
+        active = peak = 0
+
+        def observe(method, path):
+            nonlocal active, peak
+            if method != "GET" or "?" in path:
+                return
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                if active == 4:
+                    full.set()
+            release.wait(8)
+            with lock:
+                active -= 1
+
+        for bucket, server, _ in buckets:
+            server.validate_signatures = True
+            server.observe_request = observe
+            server.objects = {f"/{bucket}/job/sub/file {i}": bytes([i]) + bucket.encode()
+                              for i in range(75)}
+            server.objects[f"/{bucket}/job/status/done"] = b"marker"
+            keys = sorted(server.objects)
+            server.list_pages = [keys[:35], keys[35:]]
+        with concurrent.futures.ThreadPoolExecutor(1) as runner:
+            start = runner.submit(self.start, env=dict(self.env, BFS_TEST_TRACE_POOL="1"))
+            try:
+                self.assertTrue(full.wait(5))
+                self.assertFalse(start.done())
+                self.assertEqual(b.operations, [])
+                self.assertFalse(any("mounted" in a for _, a, _ in self.read_events()))
+            finally:
+                release.set()
+            self.assertEqual(start.result().returncode, 0)
+        self.assertEqual(peak, 4)
+        actions = [a for _, a, _ in self.read_events()]
+        self.assertEqual(actions[:actions.index("fuse-mounted")],
+                         (["download-started"] * 3 + ["download-joined"] * 3) * 2)
+        for bucket, server, _ in buckets:
+            self.assertLessEqual(len(server.download_connections), 4)
+            for key, body in server.objects.items():
+                self.assertEqual((self.workdir(bucket) / key.split("/job/")[1]).read_bytes(), body)
+            path = self.workdir(bucket) / "sub/file 0"
+            path.write_bytes(b"X" * path.stat().st_size)
+        self.assertEqual(self.commit().returncode, 0)
+        for bucket, server, _ in buckets:
+            self.assertEqual(server.bad_signatures, [])
+            self.assertEqual([key for method, key in server.operations if method == "PUT"],
+                             [f"/{bucket}/job/sub/file 0", f"/{bucket}/job/status/done"])
+
+    def test_prefetch_duplicate_and_file_directory_conflicts_across_pages(self):
+        server = self.endpoint()
+        bucket = self.bucket("conflict")
+        self.write_config((bucket, server, True))
+        key = f"/{bucket}/job/a"
+        for other in (key, key + "/", key + "/child"):
+            server.list_pages = [[key], [other]]
+            self.assertNotEqual(self.start().returncode, 0)
+        self.assertEqual(self.read_events(), [])
+        self.assertEqual(len(server.operations), 6)
+        self.assertTrue(all("list-type" in path for _, path in server.operations))
+
+    def test_pagination_cycles_and_nonprogress_are_bounded(self):
+        server, bucket = self.endpoint(), self.bucket("cycle")
+        self.write_config((bucket, server, True))
+        pages = [[f"/{bucket}/job/{i}"] for i in range(12)]
+        for tokens, listing, expected in [
+            ([1, 2, 1], pages, 3),
+            ([1, 2, 3, 4, 2], pages, 5),
+            ([1, 2, 3], [pages[0]] * 3, 2),
+            ([1, 2], [[], []], 1),
+            (list(range(1, 13)), pages, 8),  # Test-only page limit.
+        ]:
+            with self.subTest(tokens=tokens):
+                server.operations.clear()
+                server.list_pages, server.next_tokens = listing, tokens
+                self.assertNotEqual(self.start().returncode, 0)
+                self.assertEqual(len(server.operations), expected)
+                self.assertTrue(all(m == "GET" and "list-type" in path for m, path in server.operations))
+                self.assertFalse(self.read_events())
+
+    def test_prefetch_thread_creation_failure_joins_started_workers(self):
+        server = self.endpoint()
+        bucket = self.bucket("creation")
+        self.write_config((bucket, server, True), workers=4)
+        server.objects = {f"/{bucket}/job/{i}": b"x" for i in range(10)}
+        env = dict(self.env, BFS_TEST_TRACE_POOL="1", BFS_TEST_FAIL_SECOND_THREAD="1")
+        self.assertNotEqual(self.start(env=env).returncode, 0)
+        self.assertEqual([a for _, a, _ in self.read_events()], ["download-started", "download-joined"])
+        self.assertNotEqual(self.commit().returncode, 0)
+
+    def check_blocked_prefetch(self, cancel):
+        server = self.endpoint()
+        bucket = self.bucket("blocked")
+        self.write_config((bucket, server, True), workers=2)
+        server.objects = {f"/{bucket}/job/{i}": b"data" for i in range(8)}
+        waiting, release = threading.Event(), threading.Event()
+        if not cancel:
+            server.failed_gets.add(f"/{bucket}/job/1")
+
+        def observe(method, path):
+            if path.endswith("/0"):
+                waiting.set()
+                release.wait(8)
+            elif path.endswith("/1"):
+                waiting.wait(5)
+                if cancel:
+                    release.wait(8)
+
+        server.observe_request = observe
+        with concurrent.futures.ThreadPoolExecutor(1) as runner:
+            start = runner.submit(self.start, env=dict(self.env, BFS_TEST_TRACE_POOL="1"))
+            try:
+                self.assertTrue(waiting.wait(5))
+                self.wait_for(lambda: len(server.operations) >= 3 and self.read_events())
+                if cancel:
+                    os.kill(int(self.read_events()[0][0]), signal.SIGTERM)
+                self.assertNotEqual(start.result(timeout=5).returncode, 0)
+            finally:
+                release.set()
+        self.assertEqual([a for _, a, _ in self.read_events()], ["download-started", "download-joined"])
+        self.assertEqual(len(server.operations), 3)
+        self.assertEqual(list(self.cache.glob(".download-*")), [])
+        self.assertEqual(list(self.workdir(bucket).iterdir()), [])
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertTrue(all(method == "GET" for method, _ in server.operations))
+
+    def test_prefetch_failure_cancels_inflight_worker(self):
+        self.check_blocked_prefetch(False)
+
+    def test_prefetch_signal_cancels_inflight_workers(self):
+        self.check_blocked_prefetch(True)
 
     def test_missing_continuation_token_prevents_readiness(self):
         s3 = self.endpoint()
@@ -484,6 +908,14 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotEqual(self.commit().returncode, 0)
         self.assertFalse(any(method == "PUT" for method, _ in s3.operations))
 
+    def test_fuse_unmount_error_blocks_put_even_if_mount_disappears(self):
+        server, bucket = self.endpoint(), self.bucket("unmount")
+        self.write_config((bucket, server, True))
+        self.assertEqual(self.start(env=dict(self.env, BFS_TEST_FUSE_UMOUNT_ERROR="1")).returncode, 0)
+        self.write_outputs(bucket)
+        self.assertNotEqual(self.commit().returncode, 0)
+        self.assertFalse(any(method == "PUT" for method, _ in server.operations))
+
     def test_remaining_fuse_mount_blocks_all_publication(self):
         s3 = self.endpoint()
         writable, readonly = self.bucket("writer"), self.bucket("stuck-reader")
@@ -494,6 +926,22 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn(("fuse-unmount-stuck", f"/{readonly}"),
                       [(action, path) for _, action, path in self.read_events()])
         self.assertFalse(any(method == "PUT" for method, _ in s3.operations))
+
+    def test_drain_with_matching_binary_before_upgrade(self):
+        previous = TEST_BINARY.with_name("previous-shim")
+        for owner, other in ((previous, TEST_BINARY), (TEST_BINARY, previous)):
+            server, bucket = self.endpoint(), self.bucket(owner.name)
+            self.write_config((bucket, server, True))
+            self.assertEqual(self.run_cli("start", "-f", self.config, binary=owner).returncode, 0)
+            self.write_outputs(bucket)
+            result = self.run_cli("commit", "-f", self.config, binary=other)
+            self.assertNotEqual(result.returncode, 0)
+            if other == TEST_BINARY:
+                self.assertIn("before upgrading", result.stderr)
+            self.assertFalse(any(m == "PUT" for m, _ in server.operations))
+            self.assertEqual(self.run_cli("commit", "-f", self.config, binary=owner).returncode, 0)
+            self.assertEqual([key for m, key in server.operations if m == "PUT"],
+                             [f"/{bucket}/job/data", f"/{bucket}/job/status/done"])
 
     def test_runtime_owner_and_commit_status(self):
         data_s3, read_s3 = self.endpoint(), self.endpoint()
